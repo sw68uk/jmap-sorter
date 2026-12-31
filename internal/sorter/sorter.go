@@ -286,7 +286,17 @@ func (s *Sorter) StopMonitor() {
 }
 
 func (s *Sorter) monitorLoop(ctx context.Context, doneCh chan struct{}, cfg config.Config, runner func(context.Context, func(string), func(string))) {
-	defer close(doneCh)
+	defer func() {
+		s.logger.Info("monitoring stopped")
+		close(doneCh)
+	}()
+
+	s.logger.Info("monitoring started",
+		"interval", cfg.ScanInterval.String(),
+		"eventSource", cfg.JMAPEventSource && runner != nil,
+		"debounce", cfg.EventSourceDebounce.String(),
+		"dryRun", cfg.DryRun,
+	)
 
 	if cfg.JMAPEventSource && runner != nil {
 		wakeCh := make(chan struct{}, 1)
@@ -303,6 +313,7 @@ func (s *Sorter) monitorLoop(ctx context.Context, doneCh chan struct{}, cfg conf
 					return
 				case <-wakeCh:
 					if cfg.EventSourceDebounce <= 0 {
+						s.logger.Info("eventSource triggered immediate scan")
 						s.Trigger(ModeAuto, cfg.DryRun)
 						continue
 					}
@@ -318,6 +329,7 @@ func (s *Sorter) monitorLoop(ctx context.Context, doneCh chan struct{}, cfg conf
 						debounceTimer.Reset(cfg.EventSourceDebounce)
 					}
 				case <-timerChan(debounceTimer):
+					s.logger.Info("eventSource debounce fired; triggering incremental scan")
 					s.Trigger(ModeAuto, cfg.DryRun)
 				}
 			}
@@ -328,10 +340,9 @@ func (s *Sorter) monitorLoop(ctx context.Context, doneCh chan struct{}, cfg conf
 				return
 			}
 			s.SetEventSourceStatus(status)
-			if status == jmap.EventSourceUnsupported {
-				s.logger.Info("JMAP EventSource unsupported; continuing with periodic polling")
-			}
-		}, func(_ string) {
+			s.logger.Info("JMAP EventSource status changed", "status", status)
+		}, func(newState string) {
+			s.logger.Info("JMAP EventSource Email state changed", "newState", newState)
 			select {
 			case wakeCh <- struct{}{}:
 			default:
@@ -852,6 +863,7 @@ func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sour
 			s.recordError(scopeErr, dryRun)
 			return scopeErr
 		}
+		s.logger.Info("scan started", "mode", mode, "scope", sourcePath, "folders", len(scoped), "dryRun", dryRun, "rulesRev", startRulesRev, "batchSize", batchSize)
 		finalQueryState, prog, stateCleared, err = s.runReorganize(ctx, client, scoped, batchSize, matcher, folders, dryRun)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
@@ -866,6 +878,7 @@ func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sour
 		updateRootState = true
 
 		if !doFull {
+			s.logger.Info("scan started", "mode", mode, "strategy", "incremental", "dryRun", dryRun, "rulesRev", startRulesRev, "sinceState", st.QueryState, "batchSize", batchSize)
 			var fellBack bool
 			finalQueryState, prog, fellBack, err = s.runIncremental(ctx, client, archive.ID, "Archive", st.QueryState, batchSize, matcher, folders, dryRun)
 			if err != nil {
@@ -881,6 +894,7 @@ func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sour
 		}
 
 		if doFull {
+			s.logger.Info("scan started", "mode", mode, "strategy", "full", "dryRun", dryRun, "rulesRev", startRulesRev, "batchSize", batchSize)
 			finalQueryState, prog, stateCleared, err = s.runFull(ctx, client, archive.ID, "Archive", batchSize, matcher, folders, dryRun, &prog)
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
@@ -897,6 +911,21 @@ func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sour
 	}
 
 	durationMs := time.Since(start).Milliseconds()
+
+	s.logger.Info("scan finished",
+		"mode", mode,
+		"dryRun", dryRun,
+		"scanned", prog.Scanned,
+		"matched", prog.Matched,
+		"moved", prog.Moved,
+		"wouldMove", prog.WouldMove,
+		"skippedSame", prog.SkippedSame,
+		"createdFolders", prog.CreatedFolders,
+		"failed", prog.Failed,
+		"durationMs", durationMs,
+		"queryState", finalQueryState,
+		"stateCleared", stateCleared,
+	)
 
 	s.mu.Lock()
 	s.progress = prog
@@ -982,17 +1011,32 @@ func (s *Sorter) runIncremental(
 		return "", prog, false, err
 	}
 	if latestState == sinceState {
+		s.logger.Info("incremental scan skipped (state unchanged)", "folder", sourcePath, "queryState", sinceState)
 		return sinceState, prog, false, nil
 	}
 
-	qc, err := client.QueryChanges(ctx, archiveID, sinceState, batchSize)
+	// Pass maxChanges=0 so Stalwart uses its full server limit instead of failing prematurely at batchSize.
+	qc, err := client.QueryChanges(ctx, archiveID, sinceState, 0)
 	if errors.Is(err, jmap.ErrCannotCalculateChanges) || errors.Is(err, jmap.ErrTooManyChanges) {
-		s.logger.Info("queryChanges unavailable; falling back to full scan", "reason", err.Error())
+		s.logger.Info("queryChanges unavailable; falling back to full scan",
+			"folder", sourcePath,
+			"sinceState", sinceState,
+			"latestState", latestState,
+			"reason", err.Error(),
+		)
 		return "", prog, true, nil
 	}
 	if err != nil {
 		return "", prog, false, err
 	}
+
+	s.logger.Info("incremental queryChanges result",
+		"folder", sourcePath,
+		"oldState", qc.OldQueryState,
+		"newState", qc.NewQueryState,
+		"added", len(qc.AddedIDs),
+		"removed", len(qc.RemovedIDs),
+	)
 
 	if len(qc.AddedIDs) > 0 {
 		for i := 0; i < len(qc.AddedIDs); i += batchSize {
@@ -1067,6 +1111,7 @@ func (s *Sorter) runFull(
 	var position int
 	var usePosition bool
 
+	batchNum := 0
 	for {
 		if ctx.Err() != nil {
 			return "", *prog, false, ctx.Err()
@@ -1101,11 +1146,21 @@ func (s *Sorter) runFull(
 			break
 		}
 
+		batchNum++
 		movedSet, err := s.processBatch(ctx, client, sourceMailboxID, sourcePath, page.IDs, page.Emails, matcher, folders, dryRun, prog)
 		if err != nil {
 			return "", *prog, false, err
 		}
 		s.setProgress(*prog)
+		s.logger.Info("full scan batch completed",
+			"folder", sourcePath,
+			"batch", batchNum,
+			"fetched", len(page.IDs),
+			"movedInBatch", len(movedSet),
+			"totalScanned", prog.Scanned,
+			"totalMoved", prog.Moved,
+			"totalFailed", prog.Failed,
+		)
 
 		if len(page.IDs) < batchSize {
 			break
@@ -1165,15 +1220,31 @@ func (s *Sorter) runFull(
 			break
 		}
 
-		qc, err := client.QueryChanges(ctx, sourceMailboxID, curState, batchSize)
+		// Pass maxChanges=0 so Stalwart uses its full server limit instead of failing prematurely at batchSize.
+		qc, err := client.QueryChanges(ctx, sourceMailboxID, curState, 0)
 		if errors.Is(err, jmap.ErrCannotCalculateChanges) || errors.Is(err, jmap.ErrTooManyChanges) {
-			s.logger.Info("catch-up queryChanges unavailable; next cycle will rescan", "folder", sourcePath, "reason", err.Error())
+			s.logger.Info("catch-up queryChanges unavailable; next cycle will rescan",
+				"folder", sourcePath,
+				"round", round+1,
+				"sinceState", curState,
+				"latestState", latestState,
+				"reason", err.Error(),
+			)
 			stateCleared = true
 			break
 		}
 		if err != nil {
 			return "", *prog, false, err
 		}
+
+		s.logger.Info("catch-up queryChanges result",
+			"folder", sourcePath,
+			"round", round+1,
+			"oldState", qc.OldQueryState,
+			"newState", qc.NewQueryState,
+			"added", len(qc.AddedIDs),
+			"removed", len(qc.RemovedIDs),
+		)
 
 		curState = qc.NewQueryState
 		if len(qc.AddedIDs) == 0 {
