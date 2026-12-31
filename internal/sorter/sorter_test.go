@@ -584,6 +584,68 @@ func TestReorganizeSplitsExistingSubfolderAndRespectsScope(t *testing.T) {
 	}
 }
 
+func TestReorganizeNonRecursiveOnlyScansSelectedFolder(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 50)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	_, _, err = st.SaveRules([]rules.Rule{
+		{ID: "cmb", Name: "CMB", Enabled: true, MatchMode: rules.MatchDomainAndSubdomains, Pattern: "cmbchina.com", Target: "Archive/Bank/CMB"},
+		{ID: "gh", Name: "GitHub", Enabled: true, MatchMode: rules.MatchDomainAndSubdomains, Pattern: "github.com", Target: "Archive/GitHub"},
+	})
+	if err != nil {
+		t.Fatalf("SaveRules: %v", err)
+	}
+
+	fake := newFakeJMAP()
+	fake.mailboxes = append(fake.mailboxes,
+		jmap.Mailbox{ID: "bank", Name: "Bank", ParentID: "archive"},
+		jmap.Mailbox{ID: "bank-hsbc", Name: "HSBC", ParentID: "bank"},
+		jmap.Mailbox{ID: "bank-cmb", Name: "CMB", ParentID: "bank"},
+		jmap.Mailbox{ID: "gh", Name: "GitHub", ParentID: "archive"},
+	)
+
+	fake.addEmail("m-bank", "service@cmbchina.com", 1, "bank")
+	fake.addEmail("m-child", "service@cmbchina.com", 2, "bank-hsbc")
+	fake.addEmail("m-root", "noreply@github.com", 3, "archive")
+	fake.addEmail("m-bank-gh", "noreply@github.com", 4, "bank")
+
+	sr := New(config.Config{BatchSize: 10, BatchSizeConfigured: true, HistoryLimit: 50}, fake, st, nil)
+
+	// Non-recursive reorganize on Archive/Bank must move m-bank, leave child bank-hsbc and Archive root untouched.
+	if err := sr.RunOnceWithOptions(context.Background(), ModeReorganize, false, "Archive/Bank", false); err != nil {
+		t.Fatalf("non-recursive reorganize Archive/Bank failed: %v", err)
+	}
+	if fake.emails["m-bank"].mailboxes["bank"] || !fake.emails["m-bank"].mailboxes["bank-cmb"] {
+		t.Fatalf("expected m-bank moved from Bank to Bank/CMB, got %v", fake.emails["m-bank"].mailboxes)
+	}
+	if !fake.emails["m-child"].mailboxes["bank-hsbc"] {
+		t.Fatalf("expected child folder email m-child to remain untouched when recursive=false, got %v", fake.emails["m-child"].mailboxes)
+	}
+	if !fake.emails["m-root"].mailboxes["archive"] {
+		t.Fatalf("expected Archive root email m-root to remain untouched, got %v", fake.emails["m-root"].mailboxes)
+	}
+	// Reset m-bank-gh back to bank to verify non-recursive Archive root doesn't touch it.
+	if fake.emails["m-bank-gh"].mailboxes["bank"] || !fake.emails["m-bank-gh"].mailboxes["gh"] {
+		t.Fatalf("expected m-bank-gh moved to Archive/GitHub, got %v", fake.emails["m-bank-gh"].mailboxes)
+	}
+	fake.addEmail("m-bank-gh-2", "noreply@github.com", 5, "bank")
+
+	// Non-recursive reorganize on Archive root must move m-root, leave subfolder m-bank-gh-2 and m-child untouched.
+	if err := sr.RunOnceWithOptions(context.Background(), ModeReorganize, false, "Archive", false); err != nil {
+		t.Fatalf("non-recursive reorganize Archive root failed: %v", err)
+	}
+	if fake.emails["m-root"].mailboxes["archive"] || !fake.emails["m-root"].mailboxes["gh"] {
+		t.Fatalf("expected m-root moved from Archive to Archive/GitHub, got %v", fake.emails["m-root"].mailboxes)
+	}
+	if !fake.emails["m-bank-gh-2"].mailboxes["bank"] {
+		t.Fatalf("expected subfolder email m-bank-gh-2 to remain untouched when recursive=false on Archive root, got %v", fake.emails["m-bank-gh-2"].mailboxes)
+	}
+	if !fake.emails["m-child"].mailboxes["bank-hsbc"] {
+		t.Fatalf("expected child folder email m-child to remain untouched when recursive=false on Archive root, got %v", fake.emails["m-child"].mailboxes)
+	}
+}
+
 func TestEmptyRulesBlockScanAndMonitor(t *testing.T) {
 	st, err := store.Open(t.TempDir(), 50)
 	if err != nil {

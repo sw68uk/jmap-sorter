@@ -106,6 +106,7 @@ type triggerReq struct {
 	mode       string
 	dryRun     bool
 	sourcePath string
+	recursive  bool
 }
 
 type Sorter struct {
@@ -508,6 +509,11 @@ func (s *Sorter) RunOnce(ctx context.Context, mode string, dryRun bool) error {
 
 // RunOnceWithScope executes a single scan synchronously with an optional Archive subtree scope for reorganize mode.
 func (s *Sorter) RunOnceWithScope(ctx context.Context, mode string, dryRun bool, sourcePath string) error {
+	return s.RunOnceWithOptions(ctx, mode, dryRun, sourcePath, true)
+}
+
+// RunOnceWithOptions executes a single scan synchronously with explicit reorganize scope and recursion flag.
+func (s *Sorter) RunOnceWithOptions(ctx context.Context, mode string, dryRun bool, sourcePath string, recursive bool) error {
 	if s.EnabledRuleCount() == 0 {
 		return ErrNoEnabledRules
 	}
@@ -546,16 +552,21 @@ func (s *Sorter) RunOnceWithScope(ctx context.Context, mode string, dryRun bool,
 		s.mu.Unlock()
 	}()
 
-	return s.executeScan(scanCtx, mode, dryRun, sourcePath)
+	return s.executeScan(scanCtx, mode, dryRun, sourcePath, recursive)
 }
 
 // Trigger schedules a scan in the background (coalescing concurrent requests under single-flight semantics).
 func (s *Sorter) Trigger(mode string, dryRun bool) bool {
-	return s.TriggerWithScope(mode, dryRun, "")
+	return s.TriggerWithOptions(mode, dryRun, "", true)
 }
 
 // TriggerWithScope schedules a scan with an optional Archive subtree scope for reorganize mode.
 func (s *Sorter) TriggerWithScope(mode string, dryRun bool, sourcePath string) bool {
+	return s.TriggerWithOptions(mode, dryRun, sourcePath, true)
+}
+
+// TriggerWithOptions schedules a scan with explicit reorganize scope and recursion flag.
+func (s *Sorter) TriggerWithOptions(mode string, dryRun bool, sourcePath string, recursive bool) bool {
 	if s.EnabledRuleCount() == 0 {
 		return false
 	}
@@ -569,7 +580,7 @@ func (s *Sorter) TriggerWithScope(mode string, dryRun bool, sourcePath string) b
 	if s.cfg.DryRun {
 		dryRun = true
 	}
-	req := triggerReq{mode: mode, dryRun: dryRun, sourcePath: sourcePath}
+	req := triggerReq{mode: mode, dryRun: dryRun, sourcePath: sourcePath, recursive: recursive}
 	if s.running {
 		s.pending = mergeTrigger(s.pending, req)
 		s.mu.Unlock()
@@ -679,7 +690,7 @@ func (s *Sorter) runLoop(rootCtx, scanCtx context.Context, cancel context.Cancel
 	}()
 
 	for {
-		err := s.executeScan(scanCtx, current.mode, current.dryRun, current.sourcePath)
+		err := s.executeScan(scanCtx, current.mode, current.dryRun, current.sourcePath, current.recursive)
 		cancel()
 
 		if err != nil {
@@ -721,9 +732,14 @@ func mergeTrigger(existing *triggerReq, incoming triggerReq) *triggerReq {
 	if modeRank(incoming.mode) > modeRank(merged.mode) {
 		merged.mode = incoming.mode
 		merged.sourcePath = incoming.sourcePath
-	} else if incoming.mode == ModeReorganize && merged.mode == ModeReorganize && incoming.sourcePath == "" {
-		// Whole Archive subtree subsumes a narrower subfolder scope.
-		merged.sourcePath = ""
+		merged.recursive = incoming.recursive
+	} else if incoming.mode == ModeReorganize && merged.mode == ModeReorganize {
+		if incoming.sourcePath == "" {
+			merged.sourcePath = ""
+		}
+		if incoming.recursive {
+			merged.recursive = true
+		}
 	}
 	if !incoming.dryRun {
 		merged.dryRun = false
@@ -832,7 +848,7 @@ func (s *Sorter) syncSessionAndMailboxes(ctx context.Context) (JMAPClient, jmap.
 	return client, archive, mailboxes, subtree, nil
 }
 
-func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sourcePath string) error {
+func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sourcePath string, recursive bool) error {
 	start := time.Now()
 	client, archive, mailboxes, subtree, err := s.syncSessionAndMailboxes(ctx)
 	if err != nil {
@@ -858,12 +874,12 @@ func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sour
 	var prog Progress
 
 	if mode == ModeReorganize {
-		scoped, includesRoot, scopeErr := filterSubtreeScope(subtree, sourcePath)
+		scoped, includesRoot, scopeErr := filterSubtreeScope(subtree, sourcePath, recursive)
 		if scopeErr != nil {
 			s.recordError(scopeErr, dryRun)
 			return scopeErr
 		}
-		s.logger.Info("scan started", "mode", mode, "scope", sourcePath, "folders", len(scoped), "dryRun", dryRun, "rulesRev", startRulesRev, "batchSize", batchSize)
+		s.logger.Info("scan started", "mode", mode, "scope", sourcePath, "recursive", recursive, "folders", len(scoped), "dryRun", dryRun, "rulesRev", startRulesRev, "batchSize", batchSize)
 		finalQueryState, prog, stateCleared, err = s.runReorganize(ctx, client, scoped, batchSize, matcher, folders, dryRun)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
@@ -1574,10 +1590,18 @@ func buildArchiveSubtreeInfo(archive jmap.Mailbox, mailboxes []jmap.Mailbox, all
 	return out, details, writable
 }
 
-func filterSubtreeScope(subtree []archiveFolder, sourcePath string) ([]archiveFolder, bool, error) {
+func filterSubtreeScope(subtree []archiveFolder, sourcePath string, recursive bool) ([]archiveFolder, bool, error) {
 	sourcePath = strings.TrimSpace(sourcePath)
 	if sourcePath == "" || sourcePath == "Archive" {
-		return subtree, true, nil
+		if recursive {
+			return subtree, true, nil
+		}
+		for _, f := range subtree {
+			if f.path == "Archive" {
+				return []archiveFolder{f}, true, nil
+			}
+		}
+		return nil, false, errors.New("Archive root not found")
 	}
 	if _, err := rules.ValidateTarget(sourcePath, nil); err != nil {
 		return nil, false, fmt.Errorf("invalid reorganize scope %q: %w", sourcePath, err)
@@ -1585,7 +1609,7 @@ func filterSubtreeScope(subtree []archiveFolder, sourcePath string) ([]archiveFo
 	prefix := sourcePath + "/"
 	var scoped []archiveFolder
 	for _, f := range subtree {
-		if f.path == sourcePath || strings.HasPrefix(f.path, prefix) {
+		if f.path == sourcePath || (recursive && strings.HasPrefix(f.path, prefix)) {
 			scoped = append(scoped, f)
 		}
 	}

@@ -49,6 +49,7 @@
     emptyRulesWarn: document.getElementById("empty-rules-warn"),
     rulesLockBanner: document.getElementById("rules-lock-banner"),
     reorgScope: document.getElementById("reorg-scope"),
+    reorgRecursive: document.getElementById("reorg-recursive"),
     whitelistNote: document.getElementById("whitelist-note"),
     ruleForm: document.getElementById("rule-form"),
     ruleId: document.getElementById("rule-id"),
@@ -217,23 +218,23 @@
 
   function renderReorgScopeOptions(folders) {
     const prev = els.reorgScope.value;
-    const expected = [""].concat(folders);
+    const expected = folders.length ? folders : ["Archive"];
     const existing = Array.from(els.reorgScope.options).map((o) => o.value);
     if (existing.length === expected.length && existing.every((v, i) => v === expected[i])) {
       return;
     }
     clearChildren(els.reorgScope);
-    const allOpt = document.createElement("option");
-    allOpt.value = "";
-    allOpt.textContent = "全部 Archive（含所有子文件夹）";
-    els.reorgScope.appendChild(allOpt);
-    folders.forEach((p) => {
+    expected.forEach((p) => {
       const opt = document.createElement("option");
       opt.value = p;
-      opt.textContent = p === "Archive" ? "Archive（根目录及全部子文件夹）" : `${p}（含其子文件夹）`;
+      opt.textContent = p;
       els.reorgScope.appendChild(opt);
     });
-    if (expected.includes(prev)) els.reorgScope.value = prev;
+    if (expected.includes(prev)) {
+      els.reorgScope.value = prev;
+    } else {
+      els.reorgScope.value = expected[0];
+    }
   }
 
   function renderStatus(st) {
@@ -532,18 +533,21 @@
     persistRules(copy, "规则已删除");
   }
 
-  async function triggerScan(mode, dryRun, sourcePath) {
+  async function triggerScan(mode, dryRun, sourcePath, recursive) {
     showMsg(els.errorBanner, "");
     try {
       const payload = { mode, dryRun };
-      if (sourcePath) payload.sourcePath = sourcePath;
+      if (mode === "reorganize") {
+        payload.sourcePath = sourcePath || "Archive";
+        payload.recursive = Boolean(recursive);
+      }
       const data = await apiFetch("/api/scan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
       const modeName = mode === "reorganize"
-        ? `重整${sourcePath ? " " + sourcePath : "全部目录"}`
+        ? `重整 ${payload.sourcePath}${payload.recursive ? "（含子文件夹）" : "（仅当前目录）"}`
         : mode === "full" ? "全量" : "增量";
       const label = `${modeName}${dryRun ? " Dry-run" : ""}`;
       showMsg(els.globalMsg, data.started ? `已启动${label}` : `当前有扫描在运行，已合并排队${label}`);
@@ -725,8 +729,8 @@
   document.getElementById("btn-scan-auto-dry").addEventListener("click", () => triggerScan("auto", true));
   document.getElementById("btn-scan-full").addEventListener("click", () => triggerScan("full", false));
   document.getElementById("btn-scan-full-dry").addEventListener("click", () => triggerScan("full", true));
-  document.getElementById("btn-reorg").addEventListener("click", () => triggerScan("reorganize", false, els.reorgScope.value));
-  document.getElementById("btn-reorg-dry").addEventListener("click", () => triggerScan("reorganize", true, els.reorgScope.value));
+  document.getElementById("btn-reorg").addEventListener("click", () => triggerScan("reorganize", false, els.reorgScope.value, els.reorgRecursive.checked));
+  document.getElementById("btn-reorg-dry").addEventListener("click", () => triggerScan("reorganize", true, els.reorgScope.value, els.reorgRecursive.checked));
 
   els.logoutBtn.addEventListener("click", async () => {
     try {

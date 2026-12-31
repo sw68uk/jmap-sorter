@@ -87,10 +87,14 @@
       </div>
       <div class="actions" style="align-items:center;border-top:1px solid var(--border);padding-top:12px;">
         <label for="reorg-scope" style="margin:0;white-space:nowrap;">重整范围：</label>
-        <select id="reorg-scope" style="max-width:280px;">
-          <option value="">全部 Archive（含所有子文件夹）</option>
+        <select id="reorg-scope" style="max-width:260px;">
+          <option value="Archive">Archive</option>
         </select>
-        <button id="btn-reorg" type="button">按新规则重整已分类目录</button>
+        <label for="reorg-recursive" style="margin:0;display:flex;align-items:center;gap:5px;white-space:nowrap;color:var(--text);cursor:pointer;">
+          <input id="reorg-recursive" type="checkbox" checked>
+          包含子文件夹
+        </label>
+        <button id="btn-reorg" type="button">按新规则重整目录</button>
         <button id="btn-reorg-dry" type="button">重整 Dry-run 预览</button>
       </div>
       <div class="hint">仅限 Archive 及其子文件夹（绝不触碰 INBOX 等外部目录）；已经在目标目录的邮件自动跳过，未命中任何规则的邮件原地保留。</div>

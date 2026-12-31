@@ -441,6 +441,7 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 		Mode       string `json:"mode"`
 		DryRun     bool   `json:"dryRun"`
 		SourcePath string `json:"sourcePath"`
+		Recursive  *bool  `json:"recursive"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := decodeJSONBody(r, &req); err != nil {
@@ -462,6 +463,10 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sourcePath := strings.TrimSpace(req.SourcePath)
+	recursive := true
+	if req.Recursive != nil {
+		recursive = *req.Recursive
+	}
 	if mode == sorter.ModeReorganize && sourcePath != "" && sourcePath != "Archive" {
 		if _, err := rules.ValidateTarget(sourcePath, nil); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid reorganize scope: " + err.Error()})
@@ -470,15 +475,17 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 	}
 	if mode != sorter.ModeReorganize {
 		sourcePath = ""
+		recursive = false
 	}
 
-	started := s.sorter.TriggerWithScope(mode, req.DryRun, sourcePath)
+	started := s.sorter.TriggerWithOptions(mode, req.DryRun, sourcePath, recursive)
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"accepted":   true,
 		"started":    started,
 		"mode":       mode,
 		"dryRun":     req.DryRun,
 		"sourcePath": sourcePath,
+		"recursive":  recursive,
 	})
 }
 
