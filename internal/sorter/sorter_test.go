@@ -467,6 +467,11 @@ func TestRulesChangeCancelsActiveScanAndRestartsFull(t *testing.T) {
 	sr := New(cfg, fake, st, nil)
 	sr.SetRootContext(context.Background())
 
+	// Enable monitoring so rule change triggers an immediate cancel & full restart.
+	sr.mu.Lock()
+	sr.monitoringEnabled = true
+	sr.mu.Unlock()
+
 	sr.Trigger(ModeFull, false)
 	<-enteredPage1
 
@@ -576,5 +581,35 @@ func TestReorganizeSplitsExistingSubfolderAndRespectsScope(t *testing.T) {
 	}
 	if !sawSourceTarget {
 		t.Fatalf("expected history entry with source=Archive/Bank target=Archive/Bank/HSBC")
+	}
+}
+
+func TestEmptyRulesBlockScanAndMonitor(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 50)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	fake := newFakeJMAP()
+	sr := New(config.Config{BatchSize: 10, HistoryLimit: 50}, fake, st, nil)
+
+	if err := sr.StartMonitor(); err != ErrNoEnabledRules {
+		t.Fatalf("expected ErrNoEnabledRules on StartMonitor, got %v", err)
+	}
+	if err := sr.RunOnce(context.Background(), ModeAuto, false); err != ErrNoEnabledRules {
+		t.Fatalf("expected ErrNoEnabledRules on RunOnce, got %v", err)
+	}
+	if sr.Trigger(ModeAuto, false) {
+		t.Fatalf("expected Trigger to return false when no enabled rules exist")
+	}
+
+	// Disabled-only rule list also blocks scanning.
+	_, _, err = st.SaveRules([]rules.Rule{
+		{ID: "off", Enabled: false, MatchMode: rules.MatchDomain, Pattern: "example.com", Target: "Archive/Ex"},
+	})
+	if err != nil {
+		t.Fatalf("SaveRules: %v", err)
+	}
+	if err := sr.StartMonitor(); err != ErrNoEnabledRules {
+		t.Fatalf("expected ErrNoEnabledRules with only disabled rules, got %v", err)
 	}
 }

@@ -17,6 +17,8 @@
   };
 
   let rulesState = [];
+  let monitoringEnabled = false;
+  let enabledRuleCount = 0;
   let pollTimer = null;
   let editingIndex = -1;
 
@@ -26,7 +28,10 @@
     globalMsg: document.getElementById("global-msg"),
     batchHint: document.getElementById("batch-hint"),
     errorBanner: document.getElementById("error-banner"),
+    monitorBadge: document.getElementById("monitor-badge"),
+    monitorToggle: document.getElementById("btn-monitor-toggle"),
     runBadge: document.getElementById("run-badge"),
+    stAccount: document.getElementById("st-account"),
     stConnected: document.getElementById("st-connected"),
     stEventSource: document.getElementById("st-eventsource"),
     stArchive: document.getElementById("st-archive"),
@@ -36,6 +41,8 @@
     stProgress: document.getElementById("st-progress"),
     stRevision: document.getElementById("st-revision"),
     stLastResult: document.getElementById("st-last-result"),
+    emptyRulesWarn: document.getElementById("empty-rules-warn"),
+    rulesLockBanner: document.getElementById("rules-lock-banner"),
     reorgScope: document.getElementById("reorg-scope"),
     whitelistNote: document.getElementById("whitelist-note"),
     ruleForm: document.getElementById("rule-form"),
@@ -50,6 +57,14 @@
     matchPreview: document.getElementById("match-preview"),
     rulesTbody: document.getElementById("rules-tbody"),
     historyTbody: document.getElementById("history-tbody"),
+    scanButtons: [
+      document.getElementById("btn-scan-auto"),
+      document.getElementById("btn-scan-auto-dry"),
+      document.getElementById("btn-scan-full"),
+      document.getElementById("btn-scan-full-dry"),
+      document.getElementById("btn-reorg"),
+      document.getElementById("btn-reorg-dry"),
+    ],
   };
 
   function showMsg(el, text) {
@@ -63,13 +78,9 @@
   }
 
   function formatTime(iso) {
-    if (!iso || iso.startsWith("0001-")) {
-      return "-";
-    }
+    if (!iso || iso.startsWith("0001-")) return "-";
     const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) {
-      return "-";
-    }
+    if (Number.isNaN(d.getTime())) return "-";
     return d.toLocaleString();
   }
 
@@ -106,9 +117,7 @@
   }
 
   function clearChildren(node) {
-    while (node.firstChild) {
-      node.removeChild(node.firstChild);
-    }
+    while (node.firstChild) node.removeChild(node.firstChild);
   }
 
   function makeCell(text, cls) {
@@ -118,8 +127,67 @@
     return td;
   }
 
+  function applyControlLocks() {
+    const hasRules = enabledRuleCount > 0;
+
+    els.emptyRulesWarn.classList.toggle("hidden", hasRules);
+    els.rulesLockBanner.classList.toggle("hidden", !monitoringEnabled);
+
+    els.scanButtons.forEach((btn) => {
+      btn.disabled = !hasRules;
+    });
+
+    if (monitoringEnabled) {
+      els.monitorBadge.textContent = "监控运行中";
+      els.monitorBadge.className = "badge badge-ok";
+      els.monitorToggle.textContent = "停止监控与轮询";
+      els.monitorToggle.className = "btn-stop";
+      els.monitorToggle.disabled = false;
+    } else {
+      els.monitorBadge.textContent = "监控已停止";
+      els.monitorBadge.className = "badge";
+      els.monitorToggle.textContent = "开始监控与轮询";
+      els.monitorToggle.className = "btn-primary";
+      els.monitorToggle.disabled = !hasRules;
+    }
+
+    const lockRules = monitoringEnabled;
+    els.ruleName.disabled = lockRules;
+    els.ruleMode.disabled = lockRules;
+    els.rulePattern.disabled = lockRules;
+    els.ruleTarget.disabled = lockRules;
+    els.ruleEnabled.disabled = lockRules;
+    els.ruleSubmit.disabled = lockRules;
+    els.ruleCancel.disabled = lockRules;
+  }
+
+  function renderReorgScopeOptions(folders) {
+    const prev = els.reorgScope.value;
+    const expected = [""].concat(folders);
+    const existing = Array.from(els.reorgScope.options).map((o) => o.value);
+    if (existing.length === expected.length && existing.every((v, i) => v === expected[i])) {
+      return;
+    }
+    clearChildren(els.reorgScope);
+    const allOpt = document.createElement("option");
+    allOpt.value = "";
+    allOpt.textContent = "全部 Archive（含所有子文件夹）";
+    els.reorgScope.appendChild(allOpt);
+    folders.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p;
+      opt.textContent = p === "Archive" ? "Archive（根目录及全部子文件夹）" : `${p}（含其子文件夹）`;
+      els.reorgScope.appendChild(opt);
+    });
+    if (expected.includes(prev)) els.reorgScope.value = prev;
+  }
+
   function renderStatus(st) {
     els.currentUser.textContent = st.username || "";
+    monitoringEnabled = Boolean(st.monitoringEnabled);
+    enabledRuleCount = st.enabledRuleCount || 0;
+
+    els.stAccount.textContent = st.selectedAccount || "-";
     els.stConnected.textContent = st.connected ? "已连接" : "未连接";
     els.stEventSource.textContent = st.eventSourceStatus || "-";
     els.stArchive.textContent = st.archiveName ? `${st.archiveName} (${st.archiveId})` : "-";
@@ -159,7 +227,7 @@
     if (st.showBatchSizeHint) {
       showMsg(
         els.batchHint,
-        `优化建议：当前显式配置 BATCH_SIZE=${st.configuredBatchSize}，低于服务端支持的上限 ${st.serverMaxBatch}。取消显式配置或提高 BATCH_SIZE（最高 ${st.serverMaxBatch}）可减少大 Archive 扫描往返次数。`
+        `优化建议：当前显式配置 BATCH_SIZE=${st.configuredBatchSize}，低于服务端支持的上限 ${st.serverMaxBatch}。在系统设置中留空或提高 BATCH_SIZE（最高 ${st.serverMaxBatch}）可减少大 Archive 扫描往返次数。`
       );
     } else {
       showMsg(els.batchHint, "");
@@ -173,30 +241,9 @@
       els.whitelistNote.textContent = "白名单：允许任意合法多级 Archive/<子文件夹>";
     }
 
+    applyControlLocks();
+    renderRules();
     scheduleNextPoll(st.running);
-  }
-
-  function renderReorgScopeOptions(folders) {
-    const prev = els.reorgScope.value;
-    const expected = [""].concat(folders);
-    const existing = Array.from(els.reorgScope.options).map((o) => o.value);
-    if (existing.length === expected.length && existing.every((v, i) => v === expected[i])) {
-      return;
-    }
-    clearChildren(els.reorgScope);
-    const allOpt = document.createElement("option");
-    allOpt.value = "";
-    allOpt.textContent = "全部 Archive（含所有子文件夹）";
-    els.reorgScope.appendChild(allOpt);
-    folders.forEach((p) => {
-      const opt = document.createElement("option");
-      opt.value = p;
-      opt.textContent = p === "Archive" ? "Archive（根目录及全部子文件夹）" : `${p}（含其子文件夹）`;
-      els.reorgScope.appendChild(opt);
-    });
-    if (expected.includes(prev)) {
-      els.reorgScope.value = prev;
-    }
   }
 
   function renderRules() {
@@ -244,34 +291,35 @@
       upBtn.type = "button";
       upBtn.className = "btn-sm";
       upBtn.textContent = "↑";
-      upBtn.title = "上移";
-      upBtn.disabled = idx === 0;
+      upBtn.disabled = monitoringEnabled || idx === 0;
       upBtn.addEventListener("click", () => moveRule(idx, -1));
 
       const downBtn = document.createElement("button");
       downBtn.type = "button";
       downBtn.className = "btn-sm";
       downBtn.textContent = "↓";
-      downBtn.title = "下移";
-      downBtn.disabled = idx === rulesState.length - 1;
+      downBtn.disabled = monitoringEnabled || idx === rulesState.length - 1;
       downBtn.addEventListener("click", () => moveRule(idx, 1));
 
       const toggleBtn = document.createElement("button");
       toggleBtn.type = "button";
       toggleBtn.className = "btn-sm";
       toggleBtn.textContent = rule.enabled ? "停用" : "启用";
+      toggleBtn.disabled = monitoringEnabled;
       toggleBtn.addEventListener("click", () => toggleRule(idx));
 
       const editBtn = document.createElement("button");
       editBtn.type = "button";
       editBtn.className = "btn-sm";
       editBtn.textContent = "编辑";
+      editBtn.disabled = monitoringEnabled;
       editBtn.addEventListener("click", () => startEdit(idx));
 
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "btn-sm btn-danger";
       delBtn.textContent = "删除";
+      delBtn.disabled = monitoringEnabled;
       delBtn.addEventListener("click", () => deleteRule(idx));
 
       actWrap.append(upBtn, downBtn, toggleBtn, editBtn, delBtn);
@@ -307,9 +355,7 @@
       resTd.appendChild(badge);
       tr.appendChild(resTd);
 
-      const ruleText = entry.ruleName
-        ? `${entry.ruleName} (${entry.pattern})`
-        : entry.pattern;
+      const ruleText = entry.ruleName ? `${entry.ruleName} (${entry.pattern})` : entry.pattern;
       tr.appendChild(makeCell(ruleText));
 
       const fromTd = document.createElement("td");
@@ -320,11 +366,9 @@
 
       const tgtTd = document.createElement("td");
       const tgtCode = document.createElement("code");
-      if (entry.source && entry.target && entry.source !== entry.target) {
-        tgtCode.textContent = `${entry.source} → ${entry.target}`;
-      } else {
-        tgtCode.textContent = entry.target || "-";
-      }
+      tgtCode.textContent = entry.source && entry.target && entry.source !== entry.target
+        ? `${entry.source} → ${entry.target}`
+        : entry.target || "-";
       tgtTd.appendChild(tgtCode);
       tr.appendChild(tgtTd);
 
@@ -346,6 +390,7 @@
   }
 
   function startEdit(idx) {
+    if (monitoringEnabled) return;
     const r = rulesState[idx];
     editingIndex = idx;
     els.ruleId.value = r.id;
@@ -369,13 +414,9 @@
         body: JSON.stringify({ rules: nextRules }),
       });
       rulesState = data.rules || [];
-      renderRules();
+      enabledRuleCount = data.enabledRuleCount || 0;
       resetForm();
-      if (data.restarted) {
-        showMsg(els.globalMsg, `${note || "规则已保存"}（已中止旧扫描并重启 Archive 根目录扫描；如需把旧子文件夹如 Archive/Bank 中的邮件按新规则细分，请点击“按新规则重整已分类目录”）`);
-      } else {
-        showMsg(els.globalMsg, note || "规则未发生变化");
-      }
+      showMsg(els.globalMsg, `${note || "规则已保存"}（点击「开始监控与轮询」或手动执行扫描生效；如需重整已分类子文件夹请使用「按新规则重整已分类目录」）`);
       await refreshAll();
     } catch (err) {
       showMsg(els.errorBanner, err.message);
@@ -423,6 +464,24 @@
     }
   }
 
+  async function toggleMonitor() {
+    showMsg(els.errorBanner, "");
+    const nextEnabled = !monitoringEnabled;
+    els.monitorToggle.disabled = true;
+    try {
+      await apiFetch("/api/monitor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      showMsg(els.globalMsg, nextEnabled ? "已开始监控与轮询（规则编辑已锁定）" : "已停止监控与轮询（现在可以修改规则）");
+      await refreshAll();
+    } catch (err) {
+      showMsg(els.errorBanner, err.message);
+      applyControlLocks();
+    }
+  }
+
   async function refreshAll() {
     try {
       const [status, history] = await Promise.all([
@@ -444,13 +503,10 @@
         apiFetch("/api/history"),
       ]);
       rulesState = rulesData.rules || [];
-      renderRules();
       renderStatus(status);
       renderHistory(history.entries);
     } catch (err) {
-      if (err.message !== "unauthorized") {
-        showMsg(els.errorBanner, err.message);
-      }
+      if (err.message !== "unauthorized") showMsg(els.errorBanner, err.message);
     }
   }
 
@@ -464,12 +520,14 @@
     if (!document.hidden) refreshAll();
   });
 
+  els.monitorToggle.addEventListener("click", toggleMonitor);
   els.ruleMode.addEventListener("change", updateMatchPreview);
   els.rulePattern.addEventListener("input", updateMatchPreview);
   els.ruleCancel.addEventListener("click", resetForm);
 
   els.ruleForm.addEventListener("submit", (e) => {
     e.preventDefault();
+    if (monitoringEnabled) return;
     const entry = {
       id: els.ruleId.value.trim(),
       name: els.ruleName.value.trim(),

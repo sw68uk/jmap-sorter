@@ -20,7 +20,15 @@ const (
 	ModeFull       = "full"
 	ModeReorganize = "reorganize"
 
+	EventSourceStopped = "stopped"
+
 	maxCatchUpRounds = 3
+)
+
+var (
+	ErrNoEnabledRules = errors.New("规则列表为空或没有启用的规则，无法执行扫描")
+	ErrNotConfigured  = errors.New("尚未完成 JMAP 初始化配置")
+	ErrMonitorRunning = errors.New("请先停止监控与轮询，再修改规则")
 )
 
 type JMAPClient interface {
@@ -47,6 +55,9 @@ type Progress struct {
 }
 
 type Status struct {
+	Configured            bool      `json:"configured"`
+	MonitoringEnabled     bool      `json:"monitoringEnabled"`
+	EnabledRuleCount      int       `json:"enabledRuleCount"`
 	Connected             bool      `json:"connected"`
 	EventSourceStatus     string    `json:"eventSourceStatus"`
 	ArchiveID             string    `json:"archiveId"`
@@ -89,6 +100,9 @@ type Sorter struct {
 
 	mu                sync.Mutex
 	rootCtx           context.Context
+	monitoringEnabled bool
+	monitorCancel     context.CancelFunc
+	monitorDoneCh     chan struct{}
 	running           bool
 	runMode           string
 	runDryRun         bool
@@ -110,6 +124,7 @@ type Sorter struct {
 	effectiveBatch    int
 	showBatchHint     bool
 	scanDoneCh        chan struct{}
+	eventSourceRunner func(ctx context.Context, onStatus func(string), onEmailState func(string))
 }
 
 func New(cfg config.Config, client JMAPClient, st *store.Store, logger *slog.Logger) *Sorter {
@@ -118,7 +133,7 @@ func New(cfg config.Config, client JMAPClient, st *store.Store, logger *slog.Log
 	}
 	esStatus := jmap.EventSourceDisabled
 	if cfg.JMAPEventSource {
-		esStatus = jmap.EventSourceConnecting
+		esStatus = EventSourceStopped
 	}
 	s := &Sorter{
 		cfg:               cfg,
@@ -129,7 +144,203 @@ func New(cfg config.Config, client JMAPClient, st *store.Store, logger *slog.Log
 		eventSourceStatus: esStatus,
 		effectiveBatch:    cfg.BatchSize,
 	}
+	if rc, ok := client.(*jmap.Client); ok {
+		s.eventSourceRunner = rc.RunEventSource
+	}
 	return s
+}
+
+func (s *Sorter) Reconfigure(cfg config.Config, client JMAPClient) {
+	s.StopMonitor()
+	_ = s.Wait(context.Background())
+
+	s.mu.Lock()
+	s.cfg = cfg
+	s.client = client
+	s.eventSourceRunner = nil
+	if rc, ok := client.(*jmap.Client); ok {
+		s.eventSourceRunner = rc.RunEventSource
+	}
+	s.connected = false
+	s.archiveID = ""
+	s.archiveName = ""
+	s.archiveFolders = nil
+	s.serverMaxGet = 0
+	s.serverMaxSet = 0
+	s.serverMaxBatch = 0
+	s.effectiveBatch = cfg.BatchSize
+	s.showBatchHint = false
+	s.lastError = ""
+	if cfg.JMAPEventSource {
+		s.eventSourceStatus = EventSourceStopped
+	} else {
+		s.eventSourceStatus = jmap.EventSourceDisabled
+	}
+	s.mu.Unlock()
+}
+
+func (s *Sorter) EnabledRuleCount() int {
+	_, list := s.store.GetRules()
+	n := 0
+	for _, r := range list {
+		if r.Enabled {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *Sorter) IsMonitoring() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.monitoringEnabled
+}
+
+func (s *Sorter) StartMonitor() error {
+	if s.EnabledRuleCount() == 0 {
+		return ErrNoEnabledRules
+	}
+
+	s.mu.Lock()
+	if s.client == nil {
+		s.mu.Unlock()
+		return ErrNotConfigured
+	}
+	if s.monitoringEnabled {
+		s.mu.Unlock()
+		return nil
+	}
+	rootCtx := s.rootCtx
+	cfg := s.cfg
+	runner := s.eventSourceRunner
+	monCtx, monCancel := context.WithCancel(rootCtx)
+	doneCh := make(chan struct{})
+	s.monitoringEnabled = true
+	s.monitorCancel = monCancel
+	s.monitorDoneCh = doneCh
+	if cfg.JMAPEventSource && runner != nil {
+		s.eventSourceStatus = jmap.EventSourceConnecting
+	} else {
+		s.eventSourceStatus = jmap.EventSourceDisabled
+	}
+	s.mu.Unlock()
+
+	go s.monitorLoop(monCtx, doneCh, cfg, runner)
+	s.Trigger(ModeAuto, cfg.DryRun)
+	return nil
+}
+
+func (s *Sorter) StopMonitor() {
+	s.mu.Lock()
+	wasMonitoring := s.monitoringEnabled
+	monCancel := s.monitorCancel
+	monDone := s.monitorDoneCh
+	scanCancel := s.scanCancel
+	s.monitoringEnabled = false
+	s.monitorCancel = nil
+	s.monitorDoneCh = nil
+	s.pending = nil
+	s.nextScanAt = time.Time{}
+	if s.cfg.JMAPEventSource {
+		s.eventSourceStatus = EventSourceStopped
+	} else {
+		s.eventSourceStatus = jmap.EventSourceDisabled
+	}
+	s.mu.Unlock()
+
+	if monCancel != nil {
+		monCancel()
+	}
+	if scanCancel != nil {
+		scanCancel()
+	}
+	if wasMonitoring && monDone != nil {
+		<-monDone
+	}
+}
+
+func (s *Sorter) monitorLoop(ctx context.Context, doneCh chan struct{}, cfg config.Config, runner func(context.Context, func(string), func(string))) {
+	defer close(doneCh)
+
+	if cfg.JMAPEventSource && runner != nil {
+		wakeCh := make(chan struct{}, 1)
+		go func() {
+			var debounceTimer *time.Timer
+			defer func() {
+				if debounceTimer != nil {
+					debounceTimer.Stop()
+				}
+			}()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-wakeCh:
+					if cfg.EventSourceDebounce <= 0 {
+						s.Trigger(ModeAuto, cfg.DryRun)
+						continue
+					}
+					if debounceTimer == nil {
+						debounceTimer = time.NewTimer(cfg.EventSourceDebounce)
+					} else {
+						if !debounceTimer.Stop() {
+							select {
+							case <-debounceTimer.C:
+							default:
+							}
+						}
+						debounceTimer.Reset(cfg.EventSourceDebounce)
+					}
+				case <-timerChan(debounceTimer):
+					s.Trigger(ModeAuto, cfg.DryRun)
+				}
+			}
+		}()
+
+		go runner(ctx, func(status string) {
+			if ctx.Err() != nil {
+				return
+			}
+			s.SetEventSourceStatus(status)
+			if status == jmap.EventSourceUnsupported {
+				s.logger.Info("JMAP EventSource unsupported; continuing with periodic polling")
+			}
+		}, func(_ string) {
+			select {
+			case wakeCh <- struct{}{}:
+			default:
+			}
+		})
+	}
+
+	interval := cfg.ScanInterval
+	if interval <= 0 {
+		interval = config.DefaultScanInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	s.SetNextScanAt(time.Now().Add(interval))
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if s.EnabledRuleCount() == 0 {
+				go s.StopMonitor()
+				return
+			}
+			s.SetNextScanAt(time.Now().Add(interval))
+			s.Trigger(ModeAuto, cfg.DryRun)
+		}
+	}
+}
+
+func timerChan(t *time.Timer) <-chan time.Time {
+	if t == nil {
+		return nil
+	}
+	return t.C
 }
 
 func (s *Sorter) SetRootContext(ctx context.Context) {
@@ -151,7 +362,13 @@ func (s *Sorter) SetNextScanAt(t time.Time) {
 }
 
 func (s *Sorter) Status() Status {
-	rev, _ := s.store.GetRules()
+	rev, list := s.store.GetRules()
+	enabledCount := 0
+	for _, r := range list {
+		if r.Enabled {
+			enabledCount++
+		}
+	}
 	st := s.store.GetState()
 
 	s.mu.Lock()
@@ -168,6 +385,9 @@ func (s *Sorter) Status() Status {
 	copy(folders, s.archiveFolders)
 
 	return Status{
+		Configured:            s.client != nil,
+		MonitoringEnabled:     s.monitoringEnabled,
+		EnabledRuleCount:      enabledCount,
 		Connected:             s.connected,
 		EventSourceStatus:     s.eventSourceStatus,
 		ArchiveID:             s.archiveID,
@@ -242,12 +462,19 @@ func (s *Sorter) RunOnce(ctx context.Context, mode string, dryRun bool) error {
 
 // RunOnceWithScope executes a single scan synchronously with an optional Archive subtree scope for reorganize mode.
 func (s *Sorter) RunOnceWithScope(ctx context.Context, mode string, dryRun bool, sourcePath string) error {
+	if s.EnabledRuleCount() == 0 {
+		return ErrNoEnabledRules
+	}
 	mode = normalizeMode(mode)
+
+	s.mu.Lock()
+	if s.client == nil {
+		s.mu.Unlock()
+		return ErrNotConfigured
+	}
 	if s.cfg.DryRun {
 		dryRun = true
 	}
-
-	s.mu.Lock()
 	if s.running {
 		s.mu.Unlock()
 		return errors.New("scan already running")
@@ -283,14 +510,20 @@ func (s *Sorter) Trigger(mode string, dryRun bool) bool {
 
 // TriggerWithScope schedules a scan with an optional Archive subtree scope for reorganize mode.
 func (s *Sorter) TriggerWithScope(mode string, dryRun bool, sourcePath string) bool {
+	if s.EnabledRuleCount() == 0 {
+		return false
+	}
 	mode = normalizeMode(mode)
+
+	s.mu.Lock()
+	if s.client == nil {
+		s.mu.Unlock()
+		return false
+	}
 	if s.cfg.DryRun {
 		dryRun = true
 	}
-
 	req := triggerReq{mode: mode, dryRun: dryRun, sourcePath: sourcePath}
-
-	s.mu.Lock()
 	if s.running {
 		s.pending = mergeTrigger(s.pending, req)
 		s.mu.Unlock()
@@ -312,46 +545,63 @@ func (s *Sorter) TriggerWithScope(mode string, dryRun bool, sourcePath string) b
 	return true
 }
 
-func normalizeMode(mode string) string {
-	switch mode {
-	case ModeFull, ModeReorganize:
-		return mode
-	default:
-		return ModeAuto
-	}
-}
-
-// NotifyRulesChanged immediately cancels any active scan and restarts a full scan with the latest rules.
+// NotifyRulesChanged cancels any active scan, marks a full scan required, and restarts only if monitoring is active and rules exist.
 func (s *Sorter) NotifyRulesChanged() {
 	st := s.store.GetState()
 	st.NeedsFullScan = true
 	_ = s.store.SaveState(st)
 
-	req := triggerReq{mode: ModeFull, dryRun: s.cfg.DryRun}
+	hasRules := s.EnabledRuleCount() > 0
 
 	s.mu.Lock()
-	if s.running {
-		s.pending = &req
-		cancel := s.scanCancel
-		s.lastResult = "规则已更新，正在中止当前扫描并准备以新规则重启全量扫描"
+	cancel := s.scanCancel
+	wasRunning := s.running
+	monitoring := s.monitoringEnabled
+	hasClient := s.client != nil
+	req := triggerReq{mode: ModeFull, dryRun: s.cfg.DryRun}
+
+	if !hasRules || !hasClient {
+		s.pending = nil
 		s.mu.Unlock()
 		if cancel != nil {
 			cancel()
 		}
 		return
 	}
+
+	if wasRunning {
+		if monitoring {
+			s.pending = &req
+			s.lastResult = "规则已更新，正在中止当前扫描并准备以新规则重启全量扫描"
+		} else {
+			s.pending = nil
+			s.lastResult = "规则已更新，已中止当前手动扫描"
+		}
+		s.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+
+	if !monitoring {
+		s.lastResult = "规则已保存，点击「开始监控与轮询」或手动执行扫描生效"
+		s.mu.Unlock()
+		return
+	}
+
 	rootCtx := s.rootCtx
-	scanCtx, cancel := context.WithCancel(rootCtx)
+	scanCtx, newCancel := context.WithCancel(rootCtx)
 	s.running = true
 	s.runMode = req.mode
 	s.runDryRun = req.dryRun
-	s.scanCancel = cancel
+	s.scanCancel = newCancel
 	s.progress = Progress{}
 	doneCh := make(chan struct{})
 	s.scanDoneCh = doneCh
 	s.mu.Unlock()
 
-	go s.runLoop(rootCtx, scanCtx, cancel, doneCh, req)
+	go s.runLoop(rootCtx, scanCtx, newCancel, doneCh, req)
 }
 
 // Wait waits for any active scan loop to finish (useful in tests and graceful shutdown).
@@ -446,9 +696,25 @@ func modeRank(mode string) int {
 	}
 }
 
+func normalizeMode(mode string) string {
+	switch mode {
+	case ModeFull, ModeReorganize:
+		return mode
+	default:
+		return ModeAuto
+	}
+}
+
 func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sourcePath string) error {
 	start := time.Now()
-	sess, err := s.client.Discover(ctx)
+	s.mu.Lock()
+	client := s.client
+	allowedTargets := append([]string(nil), s.cfg.AllowedTargets...)
+	s.mu.Unlock()
+	if client == nil {
+		return ErrNotConfigured
+	}
+	sess, err := client.Discover(ctx)
 	if err != nil {
 		s.recordError(err, dryRun)
 		return err
@@ -460,7 +726,7 @@ func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sour
 	batchSize := s.effectiveBatch
 	s.mu.Unlock()
 
-	mailboxes, _, err := s.client.GetMailboxes(ctx)
+	mailboxes, _, err := client.GetMailboxes(ctx)
 	if err != nil {
 		s.recordError(err, dryRun)
 		return err
@@ -483,7 +749,7 @@ func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sour
 	s.archiveFolders = folderPaths
 	s.mu.Unlock()
 
-	folders := newFolderResolver(s.client, archive.ID, mailboxes, s.cfg.AllowedTargets)
+	folders := newFolderResolver(client, archive.ID, mailboxes, allowedTargets)
 
 	startRulesRev, ruleList := s.store.GetRules()
 	matcher := rules.NewMatcher(ruleList)
@@ -500,7 +766,7 @@ func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sour
 			s.recordError(scopeErr, dryRun)
 			return scopeErr
 		}
-		finalQueryState, prog, stateCleared, err = s.runReorganize(ctx, scoped, batchSize, matcher, folders, dryRun)
+		finalQueryState, prog, stateCleared, err = s.runReorganize(ctx, client, scoped, batchSize, matcher, folders, dryRun)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				return err
@@ -515,7 +781,7 @@ func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sour
 
 		if !doFull {
 			var fellBack bool
-			finalQueryState, prog, fellBack, err = s.runIncremental(ctx, archive.ID, "Archive", st.QueryState, batchSize, matcher, folders, dryRun)
+			finalQueryState, prog, fellBack, err = s.runIncremental(ctx, client, archive.ID, "Archive", st.QueryState, batchSize, matcher, folders, dryRun)
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					return err
@@ -529,7 +795,7 @@ func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sour
 		}
 
 		if doFull {
-			finalQueryState, prog, stateCleared, err = s.runFull(ctx, archive.ID, "Archive", batchSize, matcher, folders, dryRun, &prog)
+			finalQueryState, prog, stateCleared, err = s.runFull(ctx, client, archive.ID, "Archive", batchSize, matcher, folders, dryRun, &prog)
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					return err
@@ -614,6 +880,7 @@ func (s *Sorter) setProgress(p Progress) {
 
 func (s *Sorter) runIncremental(
 	ctx context.Context,
+	client JMAPClient,
 	archiveID string,
 	sourcePath string,
 	sinceState string,
@@ -624,7 +891,7 @@ func (s *Sorter) runIncremental(
 ) (string, Progress, bool, error) {
 	var prog Progress
 
-	latestState, err := s.client.GetArchiveQueryState(ctx, archiveID)
+	latestState, err := client.GetArchiveQueryState(ctx, archiveID)
 	if err != nil {
 		return "", prog, false, err
 	}
@@ -632,7 +899,7 @@ func (s *Sorter) runIncremental(
 		return sinceState, prog, false, nil
 	}
 
-	qc, err := s.client.QueryChanges(ctx, archiveID, sinceState, batchSize)
+	qc, err := client.QueryChanges(ctx, archiveID, sinceState, batchSize)
 	if errors.Is(err, jmap.ErrCannotCalculateChanges) || errors.Is(err, jmap.ErrTooManyChanges) {
 		s.logger.Info("queryChanges unavailable; falling back to full scan", "reason", err.Error())
 		return "", prog, true, nil
@@ -648,11 +915,11 @@ func (s *Sorter) runIncremental(
 			}
 			end := min(i+batchSize, len(qc.AddedIDs))
 			chunk := qc.AddedIDs[i:end]
-			emails, _, err := s.client.GetEmails(ctx, chunk)
+			emails, _, err := client.GetEmails(ctx, chunk)
 			if err != nil {
 				return "", prog, false, err
 			}
-			if _, err := s.processBatch(ctx, archiveID, sourcePath, chunk, emails, matcher, folders, dryRun, &prog); err != nil {
+			if _, err := s.processBatch(ctx, client, archiveID, sourcePath, chunk, emails, matcher, folders, dryRun, &prog); err != nil {
 				return "", prog, false, err
 			}
 			s.setProgress(prog)
@@ -664,6 +931,7 @@ func (s *Sorter) runIncremental(
 
 func (s *Sorter) runReorganize(
 	ctx context.Context,
+	client JMAPClient,
 	targets []archiveFolder,
 	batchSize int,
 	matcher *rules.Matcher,
@@ -681,7 +949,7 @@ func (s *Sorter) runReorganize(
 		prog.CurrentFolder = f.path
 		s.setProgress(prog)
 
-		qs, _, cleared, err := s.runFull(ctx, f.id, f.path, batchSize, matcher, folders, dryRun, &prog)
+		qs, _, cleared, err := s.runFull(ctx, client, f.id, f.path, batchSize, matcher, folders, dryRun, &prog)
 		if err != nil {
 			return "", prog, false, err
 		}
@@ -698,6 +966,7 @@ func (s *Sorter) runReorganize(
 
 func (s *Sorter) runFull(
 	ctx context.Context,
+	client JMAPClient,
 	sourceMailboxID string,
 	sourcePath string,
 	batchSize int,
@@ -728,7 +997,7 @@ func (s *Sorter) runFull(
 			params.Anchor = ""
 		}
 
-		page, err := s.client.QueryPageAndGet(ctx, params)
+		page, err := client.QueryPageAndGet(ctx, params)
 		if errors.Is(err, jmap.ErrAnchorNotFound) && !usePosition {
 			s.logger.Info("anchor disappeared during full scan; switching to position fallback", "folder", sourcePath)
 			usePosition = true
@@ -746,7 +1015,7 @@ func (s *Sorter) runFull(
 			break
 		}
 
-		movedSet, err := s.processBatch(ctx, sourceMailboxID, sourcePath, page.IDs, page.Emails, matcher, folders, dryRun, prog)
+		movedSet, err := s.processBatch(ctx, client, sourceMailboxID, sourcePath, page.IDs, page.Emails, matcher, folders, dryRun, prog)
 		if err != nil {
 			return "", *prog, false, err
 		}
@@ -781,8 +1050,11 @@ func (s *Sorter) runFull(
 			}
 		}
 
-		if s.cfg.BatchPause > 0 {
-			if !sleepCtx(ctx, s.cfg.BatchPause) {
+		s.mu.Lock()
+		pause := s.cfg.BatchPause
+		s.mu.Unlock()
+		if pause > 0 {
+			if !sleepCtx(ctx, pause) {
 				return "", *prog, false, ctx.Err()
 			}
 		}
@@ -799,7 +1071,7 @@ func (s *Sorter) runFull(
 		if ctx.Err() != nil {
 			return "", *prog, false, ctx.Err()
 		}
-		latestState, err := s.client.GetArchiveQueryState(ctx, sourceMailboxID)
+		latestState, err := client.GetArchiveQueryState(ctx, sourceMailboxID)
 		if err != nil {
 			return "", *prog, false, err
 		}
@@ -807,7 +1079,7 @@ func (s *Sorter) runFull(
 			break
 		}
 
-		qc, err := s.client.QueryChanges(ctx, sourceMailboxID, curState, batchSize)
+		qc, err := client.QueryChanges(ctx, sourceMailboxID, curState, batchSize)
 		if errors.Is(err, jmap.ErrCannotCalculateChanges) || errors.Is(err, jmap.ErrTooManyChanges) {
 			s.logger.Info("catch-up queryChanges unavailable; next cycle will rescan", "folder", sourcePath, "reason", err.Error())
 			stateCleared = true
@@ -828,11 +1100,11 @@ func (s *Sorter) runFull(
 			}
 			end := min(i+batchSize, len(qc.AddedIDs))
 			chunk := qc.AddedIDs[i:end]
-			emails, _, err := s.client.GetEmails(ctx, chunk)
+			emails, _, err := client.GetEmails(ctx, chunk)
 			if err != nil {
 				return "", *prog, false, err
 			}
-			if _, err := s.processBatch(ctx, sourceMailboxID, sourcePath, chunk, emails, matcher, folders, false, prog); err != nil {
+			if _, err := s.processBatch(ctx, client, sourceMailboxID, sourcePath, chunk, emails, matcher, folders, false, prog); err != nil {
 				return "", *prog, false, err
 			}
 			s.setProgress(*prog)
@@ -852,6 +1124,7 @@ type plannedMove struct {
 
 func (s *Sorter) processBatch(
 	ctx context.Context,
+	client JMAPClient,
 	sourceMailboxID string,
 	sourcePath string,
 	orderedIDs []string,
@@ -974,7 +1247,7 @@ func (s *Sorter) processBatch(
 	}
 
 	if len(moves) > 0 {
-		setRes, err := s.client.MoveEmails(ctx, sourceMailboxID, moves)
+		setRes, err := client.MoveEmails(ctx, sourceMailboxID, moves)
 		if err != nil {
 			return nil, err
 		}

@@ -43,6 +43,15 @@ type Config struct {
 type Overrides struct {
 	DataDir string
 	DryRun  bool
+	// AllowIncomplete permits starting the Web server without JMAP env vars so onboarding can complete setup.
+	AllowIncomplete bool
+}
+
+func (c Config) HasJMAP() bool {
+	if c.JMAPSessionURL == "" {
+		return false
+	}
+	return c.JMAPBearerToken != "" || (c.JMAPUsername != "" && c.JMAPAppPassword != "")
 }
 
 func Load(overrides Overrides) (Config, error) {
@@ -66,12 +75,14 @@ func Load(overrides Overrides) (Config, error) {
 		cfg.DataDir = overrides.DataDir
 	}
 
-	if err := validateSessionURL(cfg.JMAPSessionURL); err != nil {
-		return Config{}, err
+	if cfg.JMAPSessionURL != "" || !overrides.AllowIncomplete {
+		if err := ValidateSessionURL(cfg.JMAPSessionURL); err != nil {
+			return Config{}, err
+		}
 	}
 
-	if cfg.JMAPBearerToken == "" {
-		if cfg.JMAPUsername == "" || cfg.JMAPAppPassword == "" {
+	if !overrides.AllowIncomplete {
+		if cfg.JMAPBearerToken == "" && (cfg.JMAPUsername == "" || cfg.JMAPAppPassword == "") {
 			return Config{}, errors.New("authentication required: set JMAP_BEARER_TOKEN or both JMAP_USERNAME and JMAP_APP_PASSWORD")
 		}
 	}
@@ -132,7 +143,7 @@ func Load(overrides Overrides) (Config, error) {
 	}
 
 	if v := strings.TrimSpace(os.Getenv("ALLOWED_TARGETS")); v != "" {
-		targets, err := parseAllowedTargets(v)
+		targets, err := ParseAllowedTargetsList(strings.Split(v, ","))
 		if err != nil {
 			return Config{}, err
 		}
@@ -142,7 +153,7 @@ func Load(overrides Overrides) (Config, error) {
 	return cfg, nil
 }
 
-func validateSessionURL(raw string) error {
+func ValidateSessionURL(raw string) error {
 	if raw == "" {
 		return errors.New("JMAP_SESSION_URL is required")
 	}
@@ -159,23 +170,10 @@ func validateSessionURL(raw string) error {
 	return nil
 }
 
-func parseBoolEnv(name string, defaultVal bool) (bool, error) {
-	v := strings.TrimSpace(os.Getenv(name))
-	if v == "" {
-		return defaultVal, nil
-	}
-	b, err := strconv.ParseBool(v)
-	if err != nil {
-		return false, fmt.Errorf("invalid %s %q: must be a boolean", name, v)
-	}
-	return b, nil
-}
-
-func parseAllowedTargets(raw string) ([]string, error) {
-	parts := strings.Split(raw, ",")
-	seen := make(map[string]struct{}, len(parts))
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
+func ParseAllowedTargetsList(items []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, p := range items {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
@@ -191,6 +189,18 @@ func parseAllowedTargets(raw string) ([]string, error) {
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+func parseBoolEnv(name string, defaultVal bool) (bool, error) {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return defaultVal, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s %q: must be a boolean", name, v)
+	}
+	return b, nil
 }
 
 func validateRelativeTarget(rel string) error {

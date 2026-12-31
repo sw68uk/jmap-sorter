@@ -11,7 +11,7 @@ A minimal, zero-dependency Go utility that connects to Stalwart over **JMAP** an
 - **Move only**: `Email/set` updates only `mailboxIds/<archiveID>: null` and `mailboxIds/<targetID>: true`. It never modifies `keywords` (e.g. `$seen`) and never calls `destroy`.
 - **Target whitelist**: Rules must target `Archive/<subfolder>` (multi-level supported, e.g. `Archive/Finance/Bills`), blocking traversal and invalid segments. Optional `ALLOWED_TARGETS` adds a strict deployment-side allowlist.
 - **Minimal attack surface**: Zero third-party Go dependencies, `CGO_ENABLED=0` static binary, `FROM scratch` container running as UID `65532`, hardened `compose.yaml` (`read_only`, `cap_drop: ALL`, `no-new-privileges`).
-- **Web authentication**: On first startup, generates high-entropy random admin credentials, prints them **once** to stdout, and stores only a salted `PBKDF2-SHA256` hash in `/data/auth.json` (mode `0600`). Uses a dedicated `/login` form with `HttpOnly` + `SameSite=Strict` session cookies (no HTTP Basic Auth popup), strict CSP, same-origin CSRF checks, and login failure rate limiting.
+- **Web authentication & encrypted secrets**: Uses a 4-step **Web Onboarding Wizard** (`/onboarding`) — no environment variables are required to start the Web UI. On first startup, high-entropy random admin credentials are generated, prefilled in Step 1 (editable), and persisted only as a salted `PBKDF2-SHA256` hash in `/data/auth.json` (`0600`). Your Stalwart API Key is encrypted at rest (`AES-256-GCM` via `/data/master.key`, `0600`) inside `/data/config.json`. Uses a dedicated `/login` form with `HttpOnly` + `SameSite=Strict` session cookies (no HTTP Basic Auth popup), strict CSP, same-origin CSRF checks, and login failure rate limiting.
 
 ## Features
 
@@ -28,25 +28,31 @@ A minimal, zero-dependency Go utility that connects to Stalwart over **JMAP** an
   - **Reorganize sorted subfolders** (`mode: "reorganize"`): explicitly re-evaluate already-sorted emails inside `Archive` and its subfolders (or a specific subtree such as `Archive/Bank`, e.g. splitting `Archive/Bank` into `Archive/Bank/HSBC` and `Archive/Bank/CMB`). Emails already in their target folder are skipped, unmatched emails stay in place, and non-`Archive` folders are strictly rejected. Available in the Web UI (with Dry-run preview) and via CLI (`--once --reorganize --reorganize-scope Archive/Bank`).
   - Automatic batch sizing: when `BATCH_SIZE` is unset, uses the server's advertised `min(maxObjectsInGet, maxObjectsInSet)` (falling back to `200`). When explicitly set below the server limit, the Web UI displays an optimization tip.
 - **Dry-run preview**: Supported via `--dry-run` CLI flag, `DRY_RUN=true`, and Web UI preview buttons. Never creates folders, moves messages, or advances scan state.
-- **Embedded Web UI**: Responsive light/dark interface with zero external CDNs, browser local timezone timestamps, live scan progress, rule CRUD/toggle/reorder, manual triggers, and metadata-only classification history.
+- **Embedded Web UI**:
+  - **4-step Web Onboarding Wizard** (`/onboarding`) and **System Settings** (`/settings`): configure admin username/password, auto-discover JMAP session from your Stalwart base URL, run non-destructive API Key permission verification, and pick which account's `Archive` to manage (with an `INBOX` visibility check to verify ACL isolation).
+  - **Monitor Start/Stop & Safety Locks**: explicit Start/Stop button for SSE + polling, empty-rules protection (disallows starting monitoring or scanning when no enabled rules exist), and rule-edit locking while monitoring is running.
+  - Responsive light/dark interface with zero external CDNs, browser local timezone timestamps, live scan progress, rule CRUD/toggle/reorder, manual triggers, and metadata-only classification history.
 
 ## Quick Start (Docker Compose)
 
-1. Copy the environment template and fill in your JMAP endpoint and credentials:
-   ```bash
-   cp .env.example .env
-   ```
-   > Admin credentials for the Web UI are **not** stored in `.env`. On first startup they are generated randomly, printed **once** to stdout, and stored hashed in `/data/auth.json` (`0600`).
+**No `.env` file or JMAP environment variables are required** when using the Web Onboarding Wizard (`.env` is optional in `compose.yaml`).
 
-2. Prepare the data directory and start the container:
+1. Prepare the data directory and start the container directly:
    ```bash
    mkdir -p data
    docker compose up -d
-   docker compose logs -f jmap-sorter
    ```
-   > By default `compose.yaml` pulls `ghcr.io/sw68uk/jmap-sorter:latest` (updated on `v*` release tags). Use `:main` for the latest `main` build, or uncomment `build:` to build locally.
+   > By default `compose.yaml` pulls `ghcr.io/sw68uk/jmap-sorter:latest` (updated on `v*` release tags). Use `:main` for the latest `main` build, or uncomment `build:` to build locally. *(If running behind an HTTPS reverse proxy, optionally copy `.env.example` to `.env` and set `COOKIE_SECURE=true`.)*
 
-3. Open `http://127.0.0.1:8080`, sign in with the first-run credentials from logs, and configure your rules. Keep port `8080` bound to localhost/LAN only (or place behind an HTTPS reverse proxy with `COOKIE_SECURE=true`).
+2. Open `http://127.0.0.1:8080` — you will be guided through the 4-step `/onboarding` wizard (keep port `8080` bound to localhost/LAN only):
+   - **Step 1**: Review or edit the prefilled random admin username & password.
+   - **Step 2**: Enter your Stalwart Base URL (auto-discovers `/.well-known/jmap`).
+   - **Step 3**: Paste your Stalwart API Key — permissions are verified automatically (blocks advancing if required permissions are missing).
+   - **Step 4**: Pick the target account whose `Archive` you want to sort (including shared accounts).
+
+3. Add and enable at least one rule, then click **Start Monitoring & Polling**! You can adjust any setting or update your admin username/password anytime under **Settings** (`/settings`).
+
+> To isolate `jmap-sorter` strictly to **`Archive`** at the server level (so `INBOX` is completely inaccessible), see the **[Stalwart Least-Privilege & Archive Isolation Guide](./docs/stalwart-token.md)**.
 
 ## CLI Usage
 
@@ -59,13 +65,15 @@ JMAP_BEARER_TOKEN=... \
 
 ## Configuration
 
+All variables below are **optional** when using the Web Onboarding Wizard and Settings UI (`/settings`). `JMAP_*` environment variables are only needed for headless pre-seeding on first boot or CLI `--once` mode.
+
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `JMAP_SESSION_URL` | Yes | - | JMAP session URL (e.g. `https://mail.example.com/.well-known/jmap`) |
-| `JMAP_BEARER_TOKEN` | One of | - | Bearer token (takes precedence over App Password) |
-| `JMAP_USERNAME` | One of | - | JMAP username (paired with `JMAP_APP_PASSWORD`) |
-| `JMAP_APP_PASSWORD` | One of | - | Dedicated App Password |
-| `JMAP_ACCOUNT_ID` | No | Auto | Override `primaryAccounts["urn:ietf:params:jmap:mail"]` |
+| `JMAP_SESSION_URL` | CLI / Headless only | - | JMAP session URL (e.g. `https://mail.example.com/.well-known/jmap`) |
+| `JMAP_BEARER_TOKEN` | CLI / Headless only | - | Bearer token (takes precedence over App Password) |
+| `JMAP_USERNAME` | CLI / Headless only | - | JMAP username (paired with `JMAP_APP_PASSWORD`) |
+| `JMAP_APP_PASSWORD` | CLI / Headless only | - | Dedicated App Password |
+| `JMAP_ACCOUNT_ID` | No | Auto / UI | Override `primaryAccounts["urn:ietf:params:jmap:mail"]` |
 | `LISTEN_ADDR` | No | `:8080` | Web UI listener address |
 | `COOKIE_SECURE` | No | `false` | Force `Secure` cookie flag (enable behind HTTPS proxy) |
 | `DATA_DIR` | No | `/data` | Directory for `auth.json`, `rules.json`, `state.json`, `history.json` |

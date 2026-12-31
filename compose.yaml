@@ -14,9 +14,10 @@ services:
     security_opt:
       - no-new-privileges:true
     env_file:
-      - .env
+      - path: .env
+        required: false
     volumes:
-      # Stores auth.json, rules.json, state.json, and history.json (mode 0600)
+      # Stores master.key, auth.json, config.json, rules.json, state.json, and history.json (mode 0600)
       - ./data:/data
     ports:
       # Admin Web UI & API (STRICTLY localhost / LAN only)

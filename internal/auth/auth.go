@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,10 +46,17 @@ type Credentials struct {
 	Generated bool
 }
 
+const MinPasswordLength = 10
+
 type Manager struct {
+	authPath     string
+	mu           sync.RWMutex
 	auth         AuthFile
 	saltBytes    []byte
 	hashBytes    []byte
+	bootstrapMu  sync.Mutex
+	bootstrapUsr string
+	bootstrapPwd string
 	sessionsMu   sync.Mutex
 	sessions     map[string]sessionEntry
 	limiterMu    sync.Mutex
@@ -71,7 +79,7 @@ func Init(dataDir string, cookieSecure bool) (*Manager, Credentials, error) {
 		if err := json.Unmarshal(data, &af); err != nil {
 			return nil, Credentials{}, fmt.Errorf("parse auth.json: %w", err)
 		}
-		m, err := newManager(af, cookieSecure)
+		m, err := newManager(path, af, cookieSecure)
 		if err != nil {
 			return nil, Credentials{}, err
 		}
@@ -93,22 +101,9 @@ func Init(dataDir string, cookieSecure bool) (*Manager, Credentials, error) {
 	}
 	password := base64.RawURLEncoding.EncodeToString(pwBytes)
 
-	salt := make([]byte, saltLen)
-	if _, err := rand.Read(salt); err != nil {
-		return nil, Credentials{}, fmt.Errorf("generate salt: %w", err)
-	}
-
-	hash, err := pbkdf2.Key(sha256.New, password, salt, pbkdf2Iterations, pbkdf2KeyLen)
+	af, err := buildAuthFile(username, password)
 	if err != nil {
-		return nil, Credentials{}, fmt.Errorf("derive password hash: %w", err)
-	}
-
-	af := AuthFile{
-		Username:   username,
-		Salt:       base64.StdEncoding.EncodeToString(salt),
-		Hash:       base64.StdEncoding.EncodeToString(hash),
-		Iterations: pbkdf2Iterations,
-		Algorithm:  pbkdf2Algorithm,
+		return nil, Credentials{}, err
 	}
 	raw, err := json.MarshalIndent(af, "", "  ")
 	if err != nil {
@@ -118,10 +113,12 @@ func Init(dataDir string, cookieSecure bool) (*Manager, Credentials, error) {
 		return nil, Credentials{}, fmt.Errorf("write auth.json: %w", err)
 	}
 
-	m, err := newManager(af, cookieSecure)
+	m, err := newManager(path, af, cookieSecure)
 	if err != nil {
 		return nil, Credentials{}, err
 	}
+	m.bootstrapUsr = username
+	m.bootstrapPwd = password
 	return m, Credentials{
 		Username:  username,
 		Password:  password,
@@ -129,7 +126,25 @@ func Init(dataDir string, cookieSecure bool) (*Manager, Credentials, error) {
 	}, nil
 }
 
-func newManager(af AuthFile, cookieSecure bool) (*Manager, error) {
+func buildAuthFile(username, password string) (AuthFile, error) {
+	salt := make([]byte, saltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return AuthFile{}, fmt.Errorf("generate salt: %w", err)
+	}
+	hash, err := pbkdf2.Key(sha256.New, password, salt, pbkdf2Iterations, pbkdf2KeyLen)
+	if err != nil {
+		return AuthFile{}, fmt.Errorf("derive password hash: %w", err)
+	}
+	return AuthFile{
+		Username:   username,
+		Salt:       base64.StdEncoding.EncodeToString(salt),
+		Hash:       base64.StdEncoding.EncodeToString(hash),
+		Iterations: pbkdf2Iterations,
+		Algorithm:  pbkdf2Algorithm,
+	}, nil
+}
+
+func newManager(authPath string, af AuthFile, cookieSecure bool) (*Manager, error) {
 	if af.Algorithm != pbkdf2Algorithm {
 		return nil, fmt.Errorf("unsupported auth algorithm %q", af.Algorithm)
 	}
@@ -145,6 +160,7 @@ func newManager(af AuthFile, cookieSecure bool) (*Manager, error) {
 		return nil, errors.New("invalid auth.json: bad hash")
 	}
 	return &Manager{
+		authPath:     authPath,
 		auth:         af,
 		saltBytes:    salt,
 		hashBytes:    hash,
@@ -155,17 +171,118 @@ func newManager(af AuthFile, cookieSecure bool) (*Manager, error) {
 	}, nil
 }
 
+// BootstrapCredentials returns the generated plaintext credentials strictly before onboarding sets them.
+func (m *Manager) BootstrapCredentials() (string, string, bool) {
+	m.bootstrapMu.Lock()
+	defer m.bootstrapMu.Unlock()
+	if m.bootstrapPwd == "" {
+		return m.Username(), "", false
+	}
+	return m.bootstrapUsr, m.bootstrapPwd, true
+}
+
+// ClearBootstrapCredentials wipes any plaintext generated password from memory.
+func (m *Manager) ClearBootstrapCredentials() {
+	m.bootstrapMu.Lock()
+	defer m.bootstrapMu.Unlock()
+	m.bootstrapUsr = ""
+	m.bootstrapPwd = ""
+}
+
+// SetCredentialsOnboarding sets admin credentials during initial onboarding (before initialized=true)
+// and immediately wipes any plaintext bootstrap password from memory.
+func (m *Manager) SetCredentialsOnboarding(username, password string) error {
+	username, password, err := validateCredentialsInput(username, password)
+	if err != nil {
+		return err
+	}
+	if err := m.persistCredentials(username, password); err != nil {
+		return err
+	}
+	m.ClearBootstrapCredentials()
+	m.RevokeAllSessions()
+	return nil
+}
+
+// UpdateCredentials verifies the current password before changing username and/or password.
+func (m *Manager) UpdateCredentials(currentPassword, newUsername, newPassword string) error {
+	if !m.Verify(m.Username(), currentPassword) {
+		return errors.New("当前密码不正确")
+	}
+	newUsername = strings.TrimSpace(newUsername)
+	if newUsername == "" {
+		newUsername = m.Username()
+	}
+	if newPassword == "" {
+		newPassword = currentPassword
+	}
+	newUsername, newPassword, err := validateCredentialsInput(newUsername, newPassword)
+	if err != nil {
+		return err
+	}
+	if err := m.persistCredentials(newUsername, newPassword); err != nil {
+		return err
+	}
+	m.ClearBootstrapCredentials()
+	return nil
+}
+
+func validateCredentialsInput(username, password string) (string, string, error) {
+	username = strings.TrimSpace(username)
+	if len(username) < 3 || len(username) > 64 {
+		return "", "", errors.New("用户名长度需在 3 到 64 个字符之间")
+	}
+	if len(password) < MinPasswordLength {
+		return "", "", fmt.Errorf("密码长度至少需要 %d 个字符", MinPasswordLength)
+	}
+	return username, password, nil
+}
+
+func (m *Manager) persistCredentials(username, password string) error {
+	af, err := buildAuthFile(username, password)
+	if err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(af, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal auth.json: %w", err)
+	}
+	if err := store.WriteFileAtomic(m.authPath, raw, 0o600); err != nil {
+		return fmt.Errorf("write auth.json: %w", err)
+	}
+	salt, _ := base64.StdEncoding.DecodeString(af.Salt)
+	hash, _ := base64.StdEncoding.DecodeString(af.Hash)
+
+	m.mu.Lock()
+	m.auth = af
+	m.saltBytes = salt
+	m.hashBytes = hash
+	m.mu.Unlock()
+	return nil
+}
+
 func (m *Manager) CookieSecure() bool { return m.cookieSecure }
-func (m *Manager) Username() string     { return m.auth.Username }
+func (m *Manager) Username() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.auth.Username
+}
 
 // Verify checks credentials in constant time.
 func (m *Manager) Verify(username, password string) bool {
-	userMatch := subtle.ConstantTimeCompare([]byte(username), []byte(m.auth.Username)) == 1
-	derived, err := pbkdf2.Key(sha256.New, password, m.saltBytes, m.auth.Iterations, len(m.hashBytes))
+	m.mu.RLock()
+	expectedUser := m.auth.Username
+	salt := m.saltBytes
+	expectedHash := m.hashBytes
+	iters := m.auth.Iterations
+	m.mu.RUnlock()
+
+	userMatch := subtle.ConstantTimeCompare([]byte(username), []byte(expectedUser)) == 1
+	derived, err := pbkdf2.Key(sha256.New, password, salt, iters, len(expectedHash))
 	if err != nil {
 		return false
 	}
-	passMatch := subtle.ConstantTimeCompare(derived, m.hashBytes) == 1
+	passMatch := subtle.ConstantTimeCompare(derived, expectedHash) == 1
 	return userMatch && passMatch
 }
 
@@ -259,6 +376,23 @@ func (m *Manager) RevokeSession(token string) {
 	m.sessionsMu.Lock()
 	defer m.sessionsMu.Unlock()
 	delete(m.sessions, digest)
+}
+
+func (m *Manager) RevokeAllSessions() {
+	m.sessionsMu.Lock()
+	defer m.sessionsMu.Unlock()
+	clear(m.sessions)
+}
+
+func (m *Manager) RevokeOtherSessions(keepToken string) {
+	keepDigest := tokenDigest(keepToken)
+	m.sessionsMu.Lock()
+	defer m.sessionsMu.Unlock()
+	for k := range m.sessions {
+		if k != keepDigest {
+			delete(m.sessions, k)
+		}
+	}
 }
 
 func (m *Manager) pruneSessionsLocked(now time.Time) {

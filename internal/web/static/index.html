@@ -14,6 +14,10 @@
         <div class="topbar-sub">仅限 Archive 根目录 → Archive/&lt;多级子文件夹&gt; · 零正文读取 · 只 MOVE 不删信</div>
       </div>
       <div class="user-bar">
+        <nav class="nav-links">
+          <a class="nav-link active" href="/">规则与监控</a>
+          <a class="nav-link" href="/settings">系统设置</a>
+        </nav>
         <span id="current-user"></span>
         <button id="logout-btn" type="button" class="btn-sm">退出登录</button>
       </div>
@@ -25,10 +29,18 @@
 
     <section class="card">
       <div class="card-head">
-        <h2>运行状态</h2>
-        <span id="run-badge" class="badge">空闲</span>
+        <h2>运行状态与监控控制</h2>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span id="monitor-badge" class="badge">监控已停止</span>
+          <span id="run-badge" class="badge">空闲</span>
+          <button id="btn-monitor-toggle" type="button" class="btn-primary">开始监控与轮询</button>
+        </div>
       </div>
       <div class="stats-grid">
+        <div class="stat">
+          <div class="stat-label">管理账号</div>
+          <div id="st-account" class="stat-value">-</div>
+        </div>
         <div class="stat">
           <div class="stat-label">JMAP 连接</div>
           <div id="st-connected" class="stat-value">-</div>
@@ -63,6 +75,9 @@
         </div>
       </div>
       <div id="st-last-result" class="hint"></div>
+      <div id="empty-rules-warn" class="banner banner-warn hidden" style="margin-top:12px;margin-bottom:0;">
+        当前规则列表为空（或没有启用的规则），无法开始监控或执行任何扫描。请先在下方添加并启用至少一条规则。
+      </div>
       <div class="actions">
         <button id="btn-scan-auto" type="button" class="btn-primary">立即增量扫描</button>
         <button id="btn-scan-auto-dry" type="button">Dry-run 预览</button>
@@ -84,6 +99,10 @@
       <div class="card-head">
         <h2>分类规则（按顺序 First-Match-Wins）</h2>
         <span id="whitelist-note" class="hint"></span>
+      </div>
+
+      <div id="rules-lock-banner" class="banner banner-warn hidden">
+        监控与轮询运行中，请先点击上方「停止监控与轮询」后再添加、编辑、排序或删除规则。
       </div>
 
       <form id="rule-form">

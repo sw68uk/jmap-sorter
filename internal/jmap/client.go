@@ -40,10 +40,18 @@ func (e *MethodError) Error() string {
 	return fmt.Sprintf("jmap %s error (%s)", e.Method, e.Type)
 }
 
+type SessionAccount struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	IsPersonal bool   `json:"isPersonal"`
+	IsReadOnly bool   `json:"isReadOnly"`
+}
+
 type Session struct {
 	APIURL          string
 	EventSourceURL  string
 	AccountID       string
+	Accounts        []SessionAccount
 	MaxObjectsInGet int
 	MaxObjectsInSet int
 }
@@ -65,11 +73,24 @@ func (s Session) ServerMaxBatch() int {
 	}
 }
 
+type MailboxRights struct {
+	MayReadItems   bool `json:"mayReadItems"`
+	MayAddItems    bool `json:"mayAddItems"`
+	MayRemoveItems bool `json:"mayRemoveItems"`
+	MayCreateChild bool `json:"mayCreateChild"`
+	MaySetSeen     bool `json:"maySetSeen"`
+	MaySetKeywords bool `json:"maySetKeywords"`
+	MayDelete      bool `json:"mayDelete"`
+	MayRename      bool `json:"mayRename"`
+	MayAdmin       bool `json:"mayAdmin"`
+}
+
 type Mailbox struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	ParentID string `json:"parentId"`
-	Role     string `json:"role"`
+	ID       string         `json:"id"`
+	Name     string         `json:"name"`
+	ParentID string         `json:"parentId"`
+	Role     string         `json:"role"`
+	MyRights *MailboxRights `json:"myRights,omitempty"`
 }
 
 type EmailAddress struct {
@@ -206,7 +227,12 @@ func (c *Client) Discover(ctx context.Context) (Session, error) {
 		APIURL          string            `json:"apiUrl"`
 		EventSourceURL  string            `json:"eventSourceUrl"`
 		PrimaryAccounts map[string]string `json:"primaryAccounts"`
-		Capabilities    map[string]struct {
+		Accounts        map[string]struct {
+			Name       string `json:"name"`
+			IsPersonal bool   `json:"isPersonal"`
+			IsReadOnly bool   `json:"isReadOnly"`
+		} `json:"accounts"`
+		Capabilities map[string]struct {
 			MaxObjectsInGet int `json:"maxObjectsInGet"`
 			MaxObjectsInSet int `json:"maxObjectsInSet"`
 		} `json:"capabilities"`
@@ -222,8 +248,29 @@ func (c *Client) Discover(ctx context.Context) (Session, error) {
 	if acct == "" {
 		acct = raw.PrimaryAccounts[CapMail]
 	}
+	if acct == "" && len(raw.Accounts) > 0 {
+		for id := range raw.Accounts {
+			if acct == "" || id < acct {
+				acct = id
+			}
+		}
+	}
 	if acct == "" {
 		return Session{}, fmt.Errorf("jmap session missing primaryAccounts[%s]", CapMail)
+	}
+
+	accounts := make([]SessionAccount, 0, len(raw.Accounts))
+	for id, a := range raw.Accounts {
+		name := a.Name
+		if name == "" {
+			name = id
+		}
+		accounts = append(accounts, SessionAccount{
+			ID:         id,
+			Name:       name,
+			IsPersonal: a.IsPersonal,
+			IsReadOnly: a.IsReadOnly,
+		})
 	}
 
 	coreCap := raw.Capabilities[CapCore]
@@ -231,6 +278,7 @@ func (c *Client) Discover(ctx context.Context) (Session, error) {
 		APIURL:          raw.APIURL,
 		EventSourceURL:  raw.EventSourceURL,
 		AccountID:       acct,
+		Accounts:        accounts,
 		MaxObjectsInGet: coreCap.MaxObjectsInGet,
 		MaxObjectsInSet: coreCap.MaxObjectsInSet,
 	}
@@ -353,7 +401,7 @@ func (c *Client) GetMailboxes(ctx context.Context) ([]Mailbox, string, error) {
 	resps, err := c.call(ctx, [][]any{
 		{"Mailbox/get", map[string]any{
 			"accountId":  sess.AccountID,
-			"properties": []string{"id", "name", "parentId", "role"},
+			"properties": []string{"id", "name", "parentId", "role", "myRights"},
 		}, "m0"},
 	})
 	if err != nil {
@@ -379,7 +427,7 @@ func (c *Client) GetMailboxes(ctx context.Context) ([]Mailbox, string, error) {
 	return parsed.List, parsed.State, nil
 }
 
-// FindArchive locates the Archive root mailbox (prefers role=="archive", falls back to root mailbox named "Archive").
+// FindArchive locates the Archive root mailbox (prefers role=="archive", then root named "Archive").
 func FindArchive(mailboxes []Mailbox) (Mailbox, error) {
 	for _, mb := range mailboxes {
 		if strings.EqualFold(mb.Role, "archive") {
@@ -388,6 +436,11 @@ func FindArchive(mailboxes []Mailbox) (Mailbox, error) {
 	}
 	for _, mb := range mailboxes {
 		if mb.ParentID == "" && mb.Name == "Archive" {
+			return mb, nil
+		}
+	}
+	for _, mb := range mailboxes {
+		if mb.Name == "Archive" {
 			return mb, nil
 		}
 	}

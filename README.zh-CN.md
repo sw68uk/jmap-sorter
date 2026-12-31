@@ -11,7 +11,7 @@
 - **只 MOVE 不删信**：`Email/set` 仅更新 `mailboxIds/<archiveID>: null` 与 `mailboxIds/<targetID>: true`，不改 `keywords`（如已读状态），绝不调用 `destroy`。
 - **目标白名单**：规则目标必须为 `Archive/<子文件夹>`（支持多级如 `Archive/Finance/Bills`），拦截路径穿越与非法段。可通过 `ALLOWED_TARGETS` 叠加部署级白名单。
 - **极小攻击面**：零第三方 Go 依赖、`CGO_ENABLED=0` 纯静态单文件、`FROM scratch` 镜像（UID `65532`）、加固 `compose.yaml`（`read_only`、`cap_drop: ALL`、`no-new-privileges`）。
-- **Web 登录安全**：首次启动自动生成高熵随机管理员用户名与密码，**仅打印一次到 stdout**，仅将加盐 `PBKDF2-SHA256` 哈希写入 `/data/auth.json`（权限 `0600`）。采用独立 `/login` 表单登录页 + `HttpOnly`、`SameSite=Strict` Session Cookie（不使用 HTTP Basic Auth 弹窗），配合严格 CSP、同源 CSRF 校验和登录失败限流。
+- **Web 登录安全与密钥加密**：内置 4 步 **Web 初始化向导**（`/onboarding`），**使用 Web 页面时无需配置任何环境变量**。首次启动自动生成高熵随机管理员用户名与密码并直接明文预填在第 1 步表单中（可直接修改），保存后立即擦除明文，仅将加盐 `PBKDF2-SHA256` 哈希写入 `/data/auth.json`（`0600`）；Stalwart API Key 通过 `/data/master.key`（`0600`）经 `AES-256-GCM` 加密保存至 `/data/config.json`（`0600`）。采用独立 `/login` 表单登录页 + `HttpOnly`、`SameSite=Strict` Session Cookie（不使用 HTTP Basic Auth 弹窗），配合严格 CSP、同源 CSRF 校验和登录失败限流。
 
 ## 核心特性
 
@@ -28,25 +28,31 @@
   - **重整已分类目录（`mode: "reorganize"`）**：支持显式按新规则重跑 `Archive` 及其子文件夹（也可限定到某个子树，例如把之前统一放进 `Archive/Bank` 的邮件按新规则细分到 `Archive/Bank/HSBC`、`Archive/Bank/CMB`）。已在目标目录的邮件自动跳过，未命中规则的邮件原地保留，严禁触碰 `INBOX` 等外部目录。支持 Web 页一键操作（含 Dry-run 预览）与 CLI 参数（`--once --reorganize --reorganize-scope Archive/Bank`）。
   - 自适应批大小：未显式配置 `BATCH_SIZE` 时，优先使用服务端声明的 `min(maxObjectsInGet, maxObjectsInSet)`（服务端未提供时回退 `200`）；显式配置且低于服务端上限时，Web 页会提示建议提高或取消显式限制。
 - **Dry-run 预览**：支持 `--dry-run` CLI 参数、`DRY_RUN=true` 及 Web 页预览按钮。不建文件夹、不移信、不推进扫描状态。
-- **embed Web 管理页**：响应式深浅色自适应、无外部 CDN、浏览器本地时区渲染时间，支持实时进度、规则增删改/启用停用/上下排序、手动触发以及不含主题正文的分类记录查询。
+- **embed Web 管理页**：
+  - **4 步初始化向导（`/onboarding`）与系统设置页（`/settings`）**：页面内设置或修改管理员用户名/密码、输入 Stalwart Base URL 自动发现 JMAP Session、非破坏性验证 API Key 权限是否充足、列出并选择目标账号（同时提示是否暴露 `INBOX` 以便核查 ACL 隔离）。
+  - **监控启停与安全保护**：提供「开始/停止监控与轮询」开关；规则列表为空（或无启用规则）时禁止开启监控或执行扫描；修改规则前需先停止监控与轮询。
+  - 响应式深浅色自适应、无外部 CDN、浏览器本地时区渲染时间，支持实时进度、规则增删改/启用停用/上下排序、手动触发以及不含主题正文的分类记录查询。
 
 ## 快速部署（Docker Compose）
 
-1. 复制环境变量模板并填写 JMAP 地址与认证信息：
-   ```bash
-   cp .env.example .env
-   ```
-   > Web 管理页管理员账号和密码**不需要**写入 `.env`。首次启动时自动生成随机强密码，在日志中打印**一次**，仅将哈希保存到 `/data/auth.json`（`0600`）。
+**通过 Web 向导初始化时，不需要创建 `.env`，也可以不传任何环境变量**（`compose.yaml` 中 `.env` 为可选）。
 
-2. 创建数据目录并启动容器：
+1. 创建数据目录并直接启动容器：
    ```bash
    mkdir -p data
    docker compose up -d
-   docker compose logs -f jmap-sorter
    ```
-   > `compose.yaml` 默认拉取 `ghcr.io/sw68uk/jmap-sorter:latest`（仅在发布 `v*` Tag 时更新）；使用最新 `main` 分支可改为 `:main`，也可取消注释 `build:` 改为本地构建。
+   > `compose.yaml` 默认拉取 `ghcr.io/sw68uk/jmap-sorter:latest`（仅在发布 `v*` Tag 时更新）；使用最新 `main` 分支可改为 `:main`，也可取消注释 `build:` 改为本地构建。*（若置于 HTTPS 反向代理后，可按需复制 `.env.example` 为 `.env` 并设置 `COOKIE_SECURE=true`。）*
 
-3. 打开 `http://127.0.0.1:8080`，使用首次启动日志中的账号密码登录并配置规则。请仅将 `8080` 暴露给本机/内网（若置于 HTTPS 反向代理后，建议设置 `COOKIE_SECURE=true`）。
+2. 打开 `http://127.0.0.1:8080` 按 `/onboarding` 4 步向导完成配置（请仅将 `8080` 暴露给本机/内网）：
+   - **第 1 步**：查看或修改预填的随机管理员用户名与密码。
+   - **第 2 步**：输入 Stalwart Base URL（自动探测 `/.well-known/jmap`）。
+   - **第 3 步**：填写 Stalwart API Key，自动验证权限（权限不足会阻断进入下一步）。
+   - **第 4 步**：从可用账号列表中选择要管理归档的账号（支持共享账号）。
+
+3. 添加并启用至少一条规则后，点击 **「开始监控与轮询」** 即可运行；后续可随时在 **「系统设置」**（`/settings`）修改全部连接配置或用户名密码。
+
+> 关于如何在 Stalwart **服务端层面将权限彻底隔离到 `Archive`**（使 `INBOX` 完全不可见、不可碰），请见 **[Stalwart 最小权限配置与 `Archive` 隔离指南](./docs/stalwart-token.zh-CN.md)**。
 
 ## CLI 单次预览
 
@@ -58,13 +64,15 @@ JMAP_BEARER_TOKEN=... \
 
 ## 环境变量说明
 
+使用 Web 初始化向导与「系统设置」页面时，**下表所有环境变量均为可选**；`JMAP_*` 仅用于首次启动无头预配置或 CLI `--once` 模式。
+
 | 变量 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `JMAP_SESSION_URL` | 是 | - | JMAP Session 发现地址（如 `https://mail.example.com/.well-known/jmap`） |
-| `JMAP_BEARER_TOKEN` | 二选一 | - | Bearer Token（优先级高于 App Password） |
-| `JMAP_USERNAME` | 二选一 | - | JMAP 用户名（配合 `JMAP_APP_PASSWORD`） |
-| `JMAP_APP_PASSWORD` | 二选一 | - | 独立 App Password |
-| `JMAP_ACCOUNT_ID` | 否 | 自动发现 | 覆盖 `primaryAccounts["urn:ietf:params:jmap:mail"]` |
+| `JMAP_SESSION_URL` | 仅 CLI / 无头预配 | - | JMAP Session 发现地址（如 `https://mail.example.com/.well-known/jmap`） |
+| `JMAP_BEARER_TOKEN` | 仅 CLI / 无头预配 | - | Bearer Token（优先级高于 App Password） |
+| `JMAP_USERNAME` | 仅 CLI / 无头预配 | - | JMAP 用户名（配合 `JMAP_APP_PASSWORD`） |
+| `JMAP_APP_PASSWORD` | 仅 CLI / 无头预配 | - | 独立 App Password |
+| `JMAP_ACCOUNT_ID` | 否 | 自动 / 页面选择 | 覆盖 `primaryAccounts["urn:ietf:params:jmap:mail"]` |
 | `LISTEN_ADDR` | 否 | `:8080` | Web 管理服务监听地址 |
 | `COOKIE_SECURE` | 否 | `false` | 强制为 Session Cookie 附加 `Secure` 属性 |
 | `DATA_DIR` | 否 | `/data` | 持久化目录（`auth.json`、`rules.json`、`state.json`、`history.json`） |

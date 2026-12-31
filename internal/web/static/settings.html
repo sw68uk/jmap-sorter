@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>jmap-sorter · 系统设置</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div>
+        <h1>jmap-sorter</h1>
+        <div class="topbar-sub">系统设置 · Stalwart 连接 / 账号 / 管理员凭据</div>
+      </div>
+      <div class="user-bar">
+        <nav class="nav-links">
+          <a class="nav-link" href="/">规则与监控</a>
+          <a class="nav-link active" href="/settings">系统设置</a>
+        </nav>
+        <span id="current-user"></span>
+        <button id="logout-btn" type="button" class="btn-sm">退出登录</button>
+      </div>
+    </header>
+
+    <div id="set-msg" class="banner banner-info hidden" role="status"></div>
+    <div id="set-err" class="banner banner-err hidden" role="alert"></div>
+
+    <section class="card">
+      <h2>管理员用户名与密码</h2>
+      <form id="cred-form">
+        <div class="form-grid">
+          <div>
+            <label for="cred-cur">当前密码（必填）</label>
+            <input id="cred-cur" type="password" required autocomplete="current-password">
+          </div>
+          <div>
+            <label for="cred-user">新用户名（留空不变）</label>
+            <input id="cred-user" type="text" autocomplete="username">
+          </div>
+          <div>
+            <label for="cred-new">新密码（留空不变，至少 10 位）</label>
+            <input id="cred-new" type="password" autocomplete="new-password">
+          </div>
+        </div>
+        <div class="actions">
+          <button id="cred-submit" type="submit" class="btn-primary">更新管理员凭据</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Stalwart 连接与管理账号</h2>
+      <div class="form-grid">
+        <div>
+          <label for="set-base">Stalwart Base URL</label>
+          <div class="inline-row">
+            <input id="set-base" type="text" placeholder="https://mail.example.com">
+            <button id="btn-discover" type="button">自动发现</button>
+          </div>
+        </div>
+        <div>
+          <label for="set-session">JMAP Session URL</label>
+          <input id="set-session" type="text" required>
+        </div>
+        <div>
+          <label for="set-apikey">API Key（留空保留当前已加密密钥）</label>
+          <input id="set-apikey" type="password" placeholder="留空表示不修改" autocomplete="off">
+          <div id="apikey-hint" class="hint"></div>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="btn-verify" type="button">验证权限并刷新账号列表</button>
+      </div>
+      <div id="verify-msg" class="hint" style="margin-top:8px;"></div>
+      <div id="set-accounts" class="account-list"></div>
+    </section>
+
+    <section class="card">
+      <h2>扫描与安全参数</h2>
+      <div class="form-grid">
+        <div>
+          <label for="set-allowed">ALLOWED_TARGETS（逗号分隔，留空允许全部合法 Archive/*）</label>
+          <input id="set-allowed" type="text" placeholder="GitHub,Bank/HSBC,Finance/Bills">
+        </div>
+        <div>
+          <label for="set-interval">定时兜底间隔（SCAN_INTERVAL）</label>
+          <input id="set-interval" type="text" placeholder="5m">
+        </div>
+        <div>
+          <label for="set-debounce">SSE 防抖间隔（EVENTSOURCE_DEBOUNCE）</label>
+          <input id="set-debounce" type="text" placeholder="3s">
+        </div>
+        <div>
+          <label for="set-batch">BATCH_SIZE（留空自动采用服务端上限）</label>
+          <input id="set-batch" type="text" placeholder="留空自动">
+        </div>
+        <div>
+          <label for="set-pause">批间微节流 ms（BATCH_PAUSE_MS）</label>
+          <input id="set-pause" type="text" placeholder="50">
+        </div>
+        <div class="checkbox-row">
+          <input id="set-es" type="checkbox">
+          <label for="set-es" style="margin:0;color:var(--text);">启用 JMAP EventSource 实时监听</label>
+        </div>
+        <div class="checkbox-row">
+          <input id="set-dryrun" type="checkbox">
+          <label for="set-dryrun" style="margin:0;color:var(--text);">全局 Dry-run（只读预览）</label>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="btn-save-settings" type="button" class="btn-primary">保存设置并立即生效</button>
+      </div>
+    </section>
+  </div>
+  <script src="/settings.js" defer></script>
+</body>
+</html>

@@ -22,13 +22,18 @@ func TestWebAuthCSRFAndCSP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("auth.Init: %v", err)
 	}
+	authMgr.ClearBootstrapCredentials()
+
 	st, err := store.Open(dir, 50)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
 	client := jmap.NewClient("http://127.0.0.1:1/session", "a1", jmap.AuthOptions{BearerToken: "x"})
 	sr := sorter.New(config.Config{BatchSize: 200, HistoryLimit: 50}, client, st, nil)
-	t.Cleanup(func() { _ = sr.Wait(context.Background()) })
+	t.Cleanup(func() {
+		sr.StopMonitor()
+		_ = sr.Wait(context.Background())
+	})
 
 	srv, err := NewServer(authMgr, st, sr, []string{"GitHub", "Finance/Bills"})
 	if err != nil {
@@ -90,6 +95,27 @@ func TestWebAuthCSRFAndCSP(t *testing.T) {
 		t.Fatalf("expected HttpOnly + SameSite=Strict cookie, got %+v", sc)
 	}
 
+	// Empty rules block scan (400) and monitor start (400).
+	req = httptest.NewRequest(http.MethodPost, "http://example.local/api/scan", strings.NewReader(`{"mode":"auto"}`))
+	req.Host = "example.local"
+	req.Header.Set("Origin", "http://example.local")
+	req.AddCookie(sc)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for scan with empty rules, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "http://example.local/api/monitor", strings.NewReader(`{"enabled":true}`))
+	req.Host = "example.local"
+	req.Header.Set("Origin", "http://example.local")
+	req.AddCookie(sc)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for start monitor with empty rules, got %d", rec.Code)
+	}
+
 	// Cross-origin PUT /api/rules must be blocked (403).
 	rulesPayload := `{"rules":[{"name":"GH","enabled":true,"matchMode":"domain_and_subdomains","pattern":"github.com","target":"Archive/GitHub"}]}`
 	req = httptest.NewRequest(http.MethodPut, "http://example.local/api/rules", strings.NewReader(rulesPayload))
@@ -114,7 +140,7 @@ func TestWebAuthCSRFAndCSP(t *testing.T) {
 		t.Fatalf("expected 400 for disallowed target, got %d", rec.Code)
 	}
 
-	// Same-origin valid target accepted (200).
+	// Same-origin valid target accepted (200) while monitoring is stopped.
 	req = httptest.NewRequest(http.MethodPut, "http://example.local/api/rules", strings.NewReader(rulesPayload))
 	req.Host = "example.local"
 	req.Header.Set("Origin", "http://example.local")
@@ -123,6 +149,39 @@ func TestWebAuthCSRFAndCSP(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for valid PUT /api/rules, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Start monitoring succeeds once rules exist.
+	req = httptest.NewRequest(http.MethodPost, "http://example.local/api/monitor", strings.NewReader(`{"enabled":true}`))
+	req.Host = "example.local"
+	req.Header.Set("Origin", "http://example.local")
+	req.AddCookie(sc)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 to start monitoring, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Editing rules while monitoring is active MUST return 409 Conflict.
+	req = httptest.NewRequest(http.MethodPut, "http://example.local/api/rules", strings.NewReader(rulesPayload))
+	req.Host = "example.local"
+	req.Header.Set("Origin", "http://example.local")
+	req.AddCookie(sc)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 editing rules while monitoring active, got %d", rec.Code)
+	}
+
+	// Stop monitoring.
+	req = httptest.NewRequest(http.MethodPost, "http://example.local/api/monitor", strings.NewReader(`{"enabled":false}`))
+	req.Host = "example.local"
+	req.Header.Set("Origin", "http://example.local")
+	req.AddCookie(sc)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 to stop monitoring, got %d", rec.Code)
 	}
 
 	// Invalid reorganize scope rejected (400).
@@ -147,6 +206,35 @@ func TestWebAuthCSRFAndCSP(t *testing.T) {
 		t.Fatalf("expected 202 for valid reorganize request, got %d: %s", rec.Code, rec.Body.String())
 	}
 
+	// Update credentials verifies current password and updates username/password.
+	req = httptest.NewRequest(http.MethodPut, "http://example.local/api/settings/credentials", strings.NewReader(`{"currentPassword":"wrong","newUsername":"bob","newPassword":"new-strong-password-123"}`))
+	req.Host = "example.local"
+	req.Header.Set("Origin", "http://example.local")
+	req.AddCookie(sc)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wrong current password, got %d", rec.Code)
+	}
+
+	credUpdateBody, _ := json.Marshal(map[string]string{
+		"currentPassword": creds.Password,
+		"newUsername":     "alice-admin",
+		"newPassword":     "NewStrongPass!2026",
+	})
+	req = httptest.NewRequest(http.MethodPut, "http://example.local/api/settings/credentials", bytes.NewReader(credUpdateBody))
+	req.Host = "example.local"
+	req.Header.Set("Origin", "http://example.local")
+	req.AddCookie(sc)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 updating credentials, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !authMgr.Verify("alice-admin", "NewStrongPass!2026") {
+		t.Fatalf("expected updated credentials to verify")
+	}
+
 	// Logout invalidates session.
 	req = httptest.NewRequest(http.MethodPost, "http://example.local/api/logout", nil)
 	req.Host = "example.local"
@@ -164,5 +252,73 @@ func TestWebAuthCSRFAndCSP(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after logout, got %d", rec.Code)
+	}
+}
+
+func TestOnboardingFlowRedirectsAndWipesBootstrapPassword(t *testing.T) {
+	dir := t.TempDir()
+	masterKey, err := store.LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateMasterKey: %v", err)
+	}
+	authMgr, creds, err := auth.Init(dir, false)
+	if err != nil {
+		t.Fatalf("auth.Init: %v", err)
+	}
+	st, err := store.Open(dir, 50)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	sr := sorter.New(config.Config{BatchSize: 200, HistoryLimit: 50}, nil, st, nil)
+	srv, err := NewServerWithOptions(ServerOptions{
+		DataDir:   dir,
+		MasterKey: masterKey,
+		AppConfig: store.AppConfig{Initialized: false},
+		BaseCfg:   config.Config{BatchSize: 200, HistoryLimit: 50},
+		Auth:      authMgr,
+		Store:     st,
+		Sorter:    sr,
+	})
+	if err != nil {
+		t.Fatalf("NewServerWithOptions: %v", err)
+	}
+	h := srv.Handler()
+
+	// Uninitialized / and /login redirect to /onboarding.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/onboarding" {
+		t.Fatalf("expected / -> /onboarding, got %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Onboarding state exposes bootstrap plaintext password BEFORE step 1.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/onboarding/state", nil))
+	var stateResp map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &stateResp)
+	if stateResp["password"] != creds.Password {
+		t.Fatalf("expected bootstrap password prefilled in step 1")
+	}
+
+	// Step 1 saves custom credentials, sets session cookie, and wipes plaintext bootstrap password.
+	step1Body, _ := json.Marshal(map[string]string{"username": "owner", "password": "MyCustomPassword123!"})
+	req := httptest.NewRequest(http.MethodPost, "http://example.local/api/onboarding/credentials", bytes.NewReader(step1Body))
+	req.Host = "example.local"
+	req.Header.Set("Origin", "http://example.local")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("step 1 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(rec.Result().Cookies()) == 0 {
+		t.Fatalf("expected session cookie after step 1")
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/onboarding/state", nil))
+	var afterResp map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &afterResp)
+	if _, leaked := afterResp["password"]; leaked {
+		t.Fatalf("bootstrap password MUST be wiped immediately after step 1")
 	}
 }

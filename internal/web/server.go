@@ -9,8 +9,11 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/sw68uk/jmap-sorter/internal/auth"
+	"github.com/sw68uk/jmap-sorter/internal/config"
+	"github.com/sw68uk/jmap-sorter/internal/jmap"
 	"github.com/sw68uk/jmap-sorter/internal/rules"
 	"github.com/sw68uk/jmap-sorter/internal/sorter"
 	"github.com/sw68uk/jmap-sorter/internal/store"
@@ -26,29 +29,72 @@ const (
 var staticFS embed.FS
 
 type Server struct {
-	auth           *auth.Manager
-	store          *store.Store
-	sorter         *sorter.Sorter
-	allowedTargets []string
-	assets         fs.FS
-	mux            *http.ServeMux
+	auth         *auth.Manager
+	store        *store.Store
+	sorter       *sorter.Sorter
+	dataDir      string
+	masterKey    []byte
+	baseCfg      config.Config
+	assets       fs.FS
+	mux          *http.ServeMux
+	mu           sync.RWMutex
+	appCfg       store.AppConfig
+	step1Done    bool
+	allowedCache []string
 }
 
-func NewServer(authMgr *auth.Manager, st *store.Store, sr *sorter.Sorter, allowedTargets []string) (*Server, error) {
+type ServerOptions struct {
+	DataDir   string
+	MasterKey []byte
+	AppConfig store.AppConfig
+	BaseCfg   config.Config
+	Auth      *auth.Manager
+	Store     *store.Store
+	Sorter    *sorter.Sorter
+}
+
+func NewServerWithOptions(opts ServerOptions) (*Server, error) {
 	sub, err := fs.Sub(staticFS, "static")
 	if err != nil {
 		return nil, err
 	}
+	allowed := append([]string(nil), opts.AppConfig.AllowedTargets...)
+	if !opts.AppConfig.Initialized && len(allowed) == 0 && len(opts.BaseCfg.AllowedTargets) > 0 {
+		allowed = append([]string(nil), opts.BaseCfg.AllowedTargets...)
+	}
 	s := &Server{
-		auth:           authMgr,
-		store:          st,
-		sorter:         sr,
-		allowedTargets: allowedTargets,
-		assets:         sub,
-		mux:            http.NewServeMux(),
+		auth:         opts.Auth,
+		store:        opts.Store,
+		sorter:       opts.Sorter,
+		dataDir:      opts.DataDir,
+		masterKey:    opts.MasterKey,
+		baseCfg:      opts.BaseCfg,
+		appCfg:       opts.AppConfig,
+		step1Done:    opts.AppConfig.Initialized,
+		allowedCache: allowed,
+		assets:       sub,
+		mux:          http.NewServeMux(),
 	}
 	s.routes()
 	return s, nil
+}
+
+// NewServer builds a pre-initialized Server (kept concise for tests).
+func NewServer(authMgr *auth.Manager, st *store.Store, sr *sorter.Sorter, allowedTargets []string) (*Server, error) {
+	return NewServerWithOptions(ServerOptions{
+		Auth:   authMgr,
+		Store:  st,
+		Sorter: sr,
+		AppConfig: store.AppConfig{
+			Initialized:    true,
+			AllowedTargets: allowedTargets,
+		},
+		BaseCfg: config.Config{
+			AllowedTargets: allowedTargets,
+			BatchSize:      config.DefaultBatchSizeFallback,
+			HistoryLimit:   config.DefaultHistoryLimit,
+		},
+	})
 }
 
 func (s *Server) Handler() http.Handler {
@@ -57,16 +103,39 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /styles.css", s.serveStatic("styles.css", "text/css; charset=utf-8"))
+
+	// Onboarding
+	s.mux.HandleFunc("GET /onboarding", s.handleOnboardingPage)
+	s.mux.HandleFunc("GET /onboarding.js", s.serveStatic("onboarding.js", "text/javascript; charset=utf-8"))
+	s.mux.HandleFunc("GET /api/onboarding/state", s.handleOnboardingState)
+	s.mux.HandleFunc("POST /api/onboarding/credentials", s.requireSameOrigin(s.handleOnboardingCredentials))
+	s.mux.HandleFunc("POST /api/onboarding/complete", s.requireSessionAPI(s.requireSameOrigin(s.handleOnboardingComplete)))
+
+	// Auth
 	s.mux.HandleFunc("GET /login", s.handleLoginPage)
 	s.mux.HandleFunc("GET /login.js", s.serveStatic("login.js", "text/javascript; charset=utf-8"))
-	s.mux.HandleFunc("GET /styles.css", s.serveStatic("styles.css", "text/css; charset=utf-8"))
 	s.mux.HandleFunc("POST /api/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/logout", s.handleLogout)
 
+	// Shared setup discovery / permission probe (requires authenticated session)
+	s.mux.HandleFunc("POST /api/setup/discover", s.requireSessionAPI(s.requireSameOrigin(s.handleSetupDiscover)))
+	s.mux.HandleFunc("POST /api/setup/verify", s.requireSessionAPI(s.requireSameOrigin(s.handleSetupVerify)))
+
+	// Main dashboard
 	s.mux.HandleFunc("GET /{$}", s.handleIndexPage)
 	s.mux.HandleFunc("GET /app.js", s.requireSessionAsset("app.js", "text/javascript; charset=utf-8"))
 
+	// Settings
+	s.mux.HandleFunc("GET /settings", s.handleSettingsPage)
+	s.mux.HandleFunc("GET /settings.js", s.requireSessionAsset("settings.js", "text/javascript; charset=utf-8"))
+	s.mux.HandleFunc("GET /api/settings", s.requireSessionAPI(s.handleGetSettings))
+	s.mux.HandleFunc("PUT /api/settings", s.requireSessionAPI(s.requireSameOrigin(s.handlePutSettings)))
+	s.mux.HandleFunc("PUT /api/settings/credentials", s.requireSessionAPI(s.requireSameOrigin(s.handlePutCredentials)))
+
+	// Runtime APIs
 	s.mux.HandleFunc("GET /api/status", s.requireSessionAPI(s.handleGetStatus))
+	s.mux.HandleFunc("POST /api/monitor", s.requireSessionAPI(s.requireSameOrigin(s.handleSetMonitor)))
 	s.mux.HandleFunc("GET /api/rules", s.requireSessionAPI(s.handleGetRules))
 	s.mux.HandleFunc("PUT /api/rules", s.requireSessionAPI(s.requireSameOrigin(s.handlePutRules)))
 	s.mux.HandleFunc("POST /api/scan", s.requireSessionAPI(s.requireSameOrigin(s.handleTriggerScan)))
@@ -83,8 +152,20 @@ func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) isInitialized() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.appCfg.Initialized
+}
+
+func (s *Server) getAllowedTargets() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]string(nil), s.allowedCache...)
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "initialized": s.isInitialized()})
 }
 
 func (s *Server) serveStatic(name, contentType string) http.HandlerFunc {
@@ -110,7 +191,19 @@ func (s *Server) requireSessionAsset(name, contentType string) http.HandlerFunc 
 	}
 }
 
+func (s *Server) handleOnboardingPage(w http.ResponseWriter, r *http.Request) {
+	if s.isInitialized() {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	s.serveStatic("onboarding.html", "text/html; charset=utf-8")(w, r)
+}
+
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
+	if !s.isInitialized() {
+		http.Redirect(w, r, "/onboarding", http.StatusFound)
+		return
+	}
 	if _, ok := s.currentSessionUser(r); ok {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
@@ -119,11 +212,27 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleIndexPage(w http.ResponseWriter, r *http.Request) {
+	if !s.isInitialized() {
+		http.Redirect(w, r, "/onboarding", http.StatusFound)
+		return
+	}
 	if _, ok := s.currentSessionUser(r); !ok {
 		http.Redirect(w, r, "/login", http.StatusFound)
 		return
 	}
 	s.serveStatic("index.html", "text/html; charset=utf-8")(w, r)
+}
+
+func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {
+	if !s.isInitialized() {
+		http.Redirect(w, r, "/onboarding", http.StatusFound)
+		return
+	}
+	if _, ok := s.currentSessionUser(r); !ok {
+		http.Redirect(w, r, "/login", http.StatusFound)
+		return
+	}
+	s.serveStatic("settings.html", "text/html; charset=utf-8")(w, r)
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -160,14 +269,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    token,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		Secure:   s.auth.CookieSecure() || r.TLS != nil,
-	})
+	s.setSessionCookie(w, r, token)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": s.auth.Username()})
 }
 
@@ -193,25 +295,80 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 	user, _ := s.currentSessionUser(r)
+	s.mu.RLock()
+	acctName := s.appCfg.JMAPAccountName
+	acctID := s.appCfg.JMAPAccountID
+	initialized := s.appCfg.Initialized
+	s.mu.RUnlock()
+
 	writeJSON(w, http.StatusOK, struct {
-		Username string `json:"username"`
+		Username        string `json:"username"`
+		Initialized     bool   `json:"initialized"`
+		SelectedAccount string `json:"selectedAccount"`
 		sorter.Status
 	}{
-		Username: user,
-		Status:   s.sorter.Status(),
+		Username:        user,
+		Initialized:     initialized,
+		SelectedAccount: firstNonEmpty(acctName, acctID),
+		Status:          s.sorter.Status(),
 	})
+}
+
+func (s *Server) handleSetMonitor(w http.ResponseWriter, r *http.Request) {
+	if !s.isInitialized() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "尚未完成初始化配置"})
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if req.Enabled {
+		if err := s.sorter.StartMonitor(); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	} else {
+		s.sorter.StopMonitor()
+	}
+
+	s.persistMonitorFlag(req.Enabled)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"monitoringEnabled": s.sorter.IsMonitoring(),
+	})
+}
+
+func (s *Server) persistMonitorFlag(enabled bool) {
+	s.mu.Lock()
+	s.appCfg.MonitoringEnabled = enabled
+	cfgCopy := s.appCfg
+	dataDir := s.dataDir
+	s.mu.Unlock()
+	if dataDir != "" {
+		_ = store.SaveAppConfig(dataDir, cfgCopy)
+	}
 }
 
 func (s *Server) handleGetRules(w http.ResponseWriter, _ *http.Request) {
 	rev, list := s.store.GetRules()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"revision":       rev,
-		"rules":          list,
-		"allowedTargets": s.allowedTargets,
+		"revision":          rev,
+		"rules":             list,
+		"allowedTargets":    s.getAllowedTargets(),
+		"monitoringEnabled": s.sorter.IsMonitoring(),
 	})
 }
 
 func (s *Server) handlePutRules(w http.ResponseWriter, r *http.Request) {
+	if s.sorter.IsMonitoring() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": sorter.ErrMonitorRunning.Error()})
+		return
+	}
+
 	var req struct {
 		Rules []rules.Rule `json:"rules"`
 	}
@@ -223,7 +380,7 @@ func (s *Server) handlePutRules(w http.ResponseWriter, r *http.Request) {
 		req.Rules = []rules.Rule{}
 	}
 
-	normalized, err := rules.NormalizeAndValidateAll(req.Rules, s.allowedTargets)
+	normalized, err := rules.NormalizeAndValidateAll(req.Rules, s.getAllowedTargets())
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -239,14 +396,24 @@ func (s *Server) handlePutRules(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"revision":  rev,
-		"changed":   changed,
-		"rules":     normalized,
-		"restarted": changed,
+		"revision":          rev,
+		"changed":           changed,
+		"rules":             normalized,
+		"monitoringEnabled": s.sorter.IsMonitoring(),
+		"enabledRuleCount":  s.sorter.EnabledRuleCount(),
 	})
 }
 
 func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
+	if !s.isInitialized() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": sorter.ErrNotConfigured.Error()})
+		return
+	}
+	if s.sorter.EnabledRuleCount() == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": sorter.ErrNoEnabledRules.Error()})
+		return
+	}
+
 	var req struct {
 		Mode       string `json:"mode"`
 		DryRun     bool   `json:"dryRun"`
@@ -295,6 +462,17 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetHistory(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"entries": s.store.GetHistory(),
+	})
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   s.auth.CookieSecure() || r.TLS != nil,
 	})
 }
 
@@ -349,10 +527,7 @@ func checkSameOrigin(r *http.Request) bool {
 func decodeJSONBody(r *http.Request, dst any) error {
 	dec := json.NewDecoder(io.LimitReader(r.Body, maxBodyBytes))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	return nil
+	return dec.Decode(dst)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -368,4 +543,71 @@ func remoteIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+// BuildRuntimeConfig merges base environment config with persisted AppConfig (decrypting secrets via masterKey).
+func BuildRuntimeConfig(base config.Config, app store.AppConfig, masterKey []byte) (config.Config, *jmap.Client, error) {
+	cfg := base
+	cfg.JMAPSessionURL = app.JMAPSessionURL
+	cfg.JMAPAccountID = app.JMAPAccountID
+	cfg.JMAPUsername = app.JMAPUsername
+	cfg.JMAPEventSource = app.JMAPEventSource
+	cfg.BatchPause = max(0, base.BatchPause)
+	cfg.DryRun = app.DryRun
+	cfg.AllowedTargets = append([]string(nil), app.AllowedTargets...)
+
+	if app.ScanInterval != "" {
+		d, err := configParseDurationPositive(app.ScanInterval)
+		if err == nil {
+			cfg.ScanInterval = d
+		}
+	}
+	if app.EventSourceDebounce != "" {
+		d, err := configParseDurationNonNeg(app.EventSourceDebounce)
+		if err == nil {
+			cfg.EventSourceDebounce = d
+		}
+	}
+	if app.BatchSizeConfigured && app.BatchSize > 0 {
+		cfg.BatchSize = app.BatchSize
+		cfg.BatchSizeConfigured = true
+	} else {
+		cfg.BatchSize = config.DefaultBatchSizeFallback
+		cfg.BatchSizeConfigured = false
+	}
+	if app.BatchPauseMs >= 0 {
+		cfg.BatchPause = parseMillis(app.BatchPauseMs)
+	}
+
+	if app.EncryptedAPIKey != "" {
+		plain, err := store.DecryptSecret(masterKey, app.EncryptedAPIKey)
+		if err != nil {
+			return config.Config{}, nil, err
+		}
+		cfg.JMAPBearerToken = plain
+	}
+	if app.EncryptedAppPass != "" {
+		plain, err := store.DecryptSecret(masterKey, app.EncryptedAppPass)
+		if err != nil {
+			return config.Config{}, nil, err
+		}
+		cfg.JMAPAppPassword = plain
+	}
+
+	if !cfg.HasJMAP() {
+		return cfg, nil, nil
+	}
+	client := jmap.NewClient(cfg.JMAPSessionURL, cfg.JMAPAccountID, jmap.AuthOptions{
+		BearerToken: cfg.JMAPBearerToken,
+		Username:    cfg.JMAPUsername,
+		AppPassword: cfg.JMAPAppPassword,
+	})
+	return cfg, client, nil
 }
