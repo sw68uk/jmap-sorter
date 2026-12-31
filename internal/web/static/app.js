@@ -133,9 +133,10 @@
     while (node.firstChild) node.removeChild(node.firstChild);
   }
 
-  function makeCell(text, cls) {
+  function makeCell(text, cls, label) {
     const td = document.createElement("td");
     if (cls) td.className = cls;
+    if (label) td.setAttribute("data-label", label);
     td.textContent = text;
     return td;
   }
@@ -325,31 +326,36 @@
 
     rulesState.forEach((rule, idx) => {
       const tr = document.createElement("tr");
-      tr.appendChild(makeCell(String(idx + 1)));
+      tr.appendChild(makeCell(String(idx + 1), "", "序号"));
 
       const statusTd = document.createElement("td");
+      statusTd.setAttribute("data-label", "状态");
       const badge = document.createElement("span");
       badge.className = rule.enabled ? "badge badge-ok" : "badge";
       badge.textContent = rule.enabled ? "启用" : "停用";
       statusTd.appendChild(badge);
       tr.appendChild(statusTd);
 
-      tr.appendChild(makeCell(rule.name || "-"));
-      tr.appendChild(makeCell(MODE_LABELS[rule.matchMode] || rule.matchMode));
+      tr.appendChild(makeCell(rule.name || "-", "", "名称"));
+      tr.appendChild(makeCell(MODE_LABELS[rule.matchMode] || rule.matchMode, "", "模式"));
 
       const patTd = document.createElement("td");
+      patTd.setAttribute("data-label", "匹配");
       const patCode = document.createElement("code");
       patCode.textContent = rule.pattern;
       patTd.appendChild(patCode);
       tr.appendChild(patTd);
 
       const tgtTd = document.createElement("td");
+      tgtTd.setAttribute("data-label", "目标");
       const tgtCode = document.createElement("code");
       tgtCode.textContent = rule.target;
       tgtTd.appendChild(tgtCode);
       tr.appendChild(tgtTd);
 
       const actTd = document.createElement("td");
+      actTd.className = "cell-actions";
+      actTd.setAttribute("data-label", "操作");
       const actWrap = document.createElement("div");
       actWrap.className = "row-actions";
 
@@ -409,9 +415,10 @@
 
     entries.forEach((entry) => {
       const tr = document.createElement("tr");
-      tr.appendChild(makeCell(formatTime(entry.timestamp)));
+      tr.appendChild(makeCell(formatTime(entry.timestamp), "", "时间"));
 
       const resTd = document.createElement("td");
+      resTd.setAttribute("data-label", "结果");
       const badge = document.createElement("span");
       const label = RESULT_LABELS[entry.result] || entry.result;
       badge.textContent = entry.error ? `${label}: ${entry.error}` : label;
@@ -422,15 +429,17 @@
       tr.appendChild(resTd);
 
       const ruleText = entry.ruleName ? `${entry.ruleName} (${entry.pattern})` : entry.pattern;
-      tr.appendChild(makeCell(ruleText));
+      tr.appendChild(makeCell(ruleText, "", "规则"));
 
       const fromTd = document.createElement("td");
+      fromTd.setAttribute("data-label", "发件人");
       const fromCode = document.createElement("code");
       fromCode.textContent = entry.from || "-";
       fromTd.appendChild(fromCode);
       tr.appendChild(fromTd);
 
       const tgtTd = document.createElement("td");
+      tgtTd.setAttribute("data-label", "路径");
       const tgtCode = document.createElement("code");
       tgtCode.textContent = entry.source && entry.target && entry.source !== entry.target
         ? `${entry.source} → ${entry.target}`
