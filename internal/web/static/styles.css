@@ -515,3 +515,35 @@ textarea {
   font-size: 13px;
   font-family: inherit;
 }
+
+.prefix-input {
+  display: flex;
+  align-items: stretch;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.prefix-addon {
+  display: flex;
+  align-items: center;
+  padding: 0 9px;
+  background: var(--surface-alt);
+  border-right: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  white-space: nowrap;
+}
+
+.prefix-input input {
+  border: 0;
+  border-radius: 0;
+  flex: 1;
+  min-width: 0;
+}
+
+.prefix-input input:focus {
+  outline: none;
+}

@@ -66,6 +66,18 @@ func NormalizeAndValidate(in Rule, allowedTargets []string) (Rule, error) {
 		return Rule{}, fmt.Errorf("unsupported matchMode %q", r.MatchMode)
 	}
 
+	if r.Target != "" && !strings.HasPrefix(r.Target, ArchivePrefix) {
+		firstSeg, _, _ := strings.Cut(strings.TrimPrefix(r.Target, "/"), "/")
+		switch strings.ToLower(firstSeg) {
+		case "inbox", "sent", "drafts", "junk", "trash", "archive":
+			return Rule{}, fmt.Errorf("invalid target %q: must be under 'Archive/'", r.Target)
+		default:
+			if !strings.HasPrefix(r.Target, "/") && !strings.ContainsRune(r.Target, '\\') {
+				r.Target = ArchivePrefix + r.Target
+			}
+		}
+	}
+
 	rel, err := ValidateTarget(r.Target, allowedTargets)
 	if err != nil {
 		return Rule{}, fmt.Errorf("invalid target %q: %w", r.Target, err)

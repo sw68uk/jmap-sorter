@@ -397,7 +397,8 @@
     els.ruleName.value = r.name || "";
     els.ruleMode.value = r.matchMode || "domain_and_subdomains";
     els.rulePattern.value = r.pattern || "";
-    els.ruleTarget.value = r.target || "";
+    const rawTarget = (r.target || "").startsWith("Archive/") ? r.target.slice("Archive/".length) : (r.target || "");
+    els.ruleTarget.value = rawTarget;
     els.ruleEnabled.checked = Boolean(r.enabled);
     els.ruleSubmit.textContent = "保存修改";
     els.ruleCancel.classList.remove("hidden");
@@ -528,12 +529,16 @@
   els.ruleForm.addEventListener("submit", (e) => {
     e.preventDefault();
     if (monitoringEnabled) return;
+    let target = els.ruleTarget.value.trim();
+    if (target.startsWith("Archive/")) {
+      target = target.slice("Archive/".length);
+    }
     const entry = {
       id: els.ruleId.value.trim(),
       name: els.ruleName.value.trim(),
       matchMode: els.ruleMode.value,
       pattern: els.rulePattern.value.trim(),
-      target: els.ruleTarget.value.trim(),
+      target: target ? `Archive/${target}` : "",
       enabled: els.ruleEnabled.checked,
     };
     const copy = rulesState.slice();

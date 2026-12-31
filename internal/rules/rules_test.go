@@ -24,6 +24,19 @@ func TestNormalizeAndValidate(t *testing.T) {
 		}
 	})
 
+	t.Run("omitting Archive/ prefix normalizes to Archive/<subfolder>", func(t *testing.T) {
+		r, err := NormalizeAndValidate(Rule{
+			Pattern: "github.com",
+			Target:  "Dev/GitHub",
+		}, []string{"Dev/GitHub"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if r.Target != "Archive/Dev/GitHub" {
+			t.Fatalf("expected Archive/Dev/GitHub, got %q", r.Target)
+		}
+	})
+
 	invalidCases := []struct {
 		name    string
 		rule    Rule

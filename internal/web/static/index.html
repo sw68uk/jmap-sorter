@@ -126,8 +126,11 @@
             <input id="rule-pattern" type="text" placeholder="例如：github.com" required>
           </div>
           <div>
-            <label for="rule-target">目标文件夹</label>
-            <input id="rule-target" type="text" placeholder="例如：Archive/GitHub" required>
+            <label for="rule-target">目标文件夹（自动归入 Archive/）</label>
+            <div class="prefix-input">
+              <span class="prefix-addon">Archive/</span>
+              <input id="rule-target" type="text" placeholder="例如：GitHub 或 Finance/Bills" required>
+            </div>
           </div>
           <div class="checkbox-row">
             <input id="rule-enabled" type="checkbox" checked>
