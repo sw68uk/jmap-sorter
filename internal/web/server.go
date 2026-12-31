@@ -342,22 +342,26 @@ func (s *Server) handleSetMonitor(w http.ResponseWriter, r *http.Request) {
 		s.sorter.StopMonitor()
 	}
 
-	s.persistMonitorFlag(req.Enabled)
+	if err := s.persistMonitorFlag(req.Enabled); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "监控状态已切换，但持久化 config.json 失败: " + err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
 		"monitoringEnabled": s.sorter.IsMonitoring(),
 	})
 }
 
-func (s *Server) persistMonitorFlag(enabled bool) {
+func (s *Server) persistMonitorFlag(enabled bool) error {
 	s.mu.Lock()
 	s.appCfg.MonitoringEnabled = enabled
 	cfgCopy := s.appCfg
 	dataDir := s.dataDir
 	s.mu.Unlock()
 	if dataDir != "" {
-		_ = store.SaveAppConfig(dataDir, cfgCopy)
+		return store.SaveAppConfig(dataDir, cfgCopy)
 	}
+	return nil
 }
 
 func (s *Server) handleGetRules(w http.ResponseWriter, _ *http.Request) {

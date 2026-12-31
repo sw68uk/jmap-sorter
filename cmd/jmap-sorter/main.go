@@ -162,6 +162,7 @@ func main() {
 	sr.SetRootContext(ctx)
 
 	if appCfg.Initialized && appCfg.MonitoringEnabled && sr.EnabledRuleCount() > 0 {
+		logger.Info("resuming monitoring from persisted config.json")
 		if err := sr.StartMonitor(); err != nil {
 			logger.Warn("monitoring could not auto-start", "err", err)
 		}

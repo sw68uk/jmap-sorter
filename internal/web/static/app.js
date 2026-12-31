@@ -31,6 +31,7 @@
     logoutBtn: document.getElementById("logout-btn"),
     globalMsg: document.getElementById("global-msg"),
     batchHint: document.getElementById("batch-hint"),
+    bulkMoveHint: document.getElementById("bulk-move-hint"),
     errorBanner: document.getElementById("error-banner"),
     monitorBadge: document.getElementById("monitor-badge"),
     monitorToggle: document.getElementById("btn-monitor-toggle"),
@@ -286,6 +287,16 @@
       );
     } else {
       showMsg(els.batchHint, "");
+    }
+
+    const movedCount = p.moved || 0;
+    if (!st.runDryRun && !st.globalDryRun && movedCount >= 100) {
+      showMsg(
+        els.bulkMoveHint,
+        `提示：本轮已移动 ${movedCount} 封邮件。短时间大量移动邮件后，邮件客户端（如 Apple Mail / FairEmail / Thunderbird）在首次打开新文件夹或追赶同步时可能会短暂卡顿，属正常现象，等待 1–2 分钟同步完成即可恢复。`
+      );
+    } else {
+      showMsg(els.bulkMoveHint, "");
     }
 
     showMsg(els.errorBanner, st.lastError || "");
