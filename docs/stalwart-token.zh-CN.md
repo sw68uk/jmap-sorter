@@ -106,7 +106,10 @@ JMAP_ACCOUNT_ID=<alice的共享accountId>
 
 # 应用侧再叠加一层目标子目录白名单
 ALLOWED_TARGETS=GitHub,Bank,Bank/HSBC,Bank/CMB,Finance/Bills
-JMAP_EVENTSOURCE=true
+# 方案 A（共享账号）下 Stalwart EventSource 不会向共享接收方推送 StateChange；
+# 建议改用较短的定时轮询（如 SCAN_INTERVAL=30s 或 1m），并按需关闭 JMAP_EVENTSOURCE。
+JMAP_EVENTSOURCE=false
+SCAN_INTERVAL=1m
 DRY_RUN=true
 ```
 
@@ -126,6 +129,21 @@ DRY_RUN=true
 如果不想维护第二个服务账号和共享 ACL：
 - 在主账号用 `Replace` 模式仍可剥离发信（`EmailSubmission*`）、删信（`jmapEmailDestroy`）、IMAP/SMTP/DAV 与所有 `sys*` 管理权限。
 - **局限**：无法在服务端阻止该 Token 读写或移动 `INBOX`。此时“仅动 `Archive`”完全依赖 `jmap-sorter` 应用自身的代码约束（硬编码 `inMailbox: archiveID` + `ALLOWED_TARGETS` + 单元测试断言）。
+
+---
+
+## 实测确认的 Stalwart 共享账号行为与建议配置
+
+在**方案 A**（独立服务账号 + 仅共享 `Archive`）下，经真实 Stalwart 环境验证，存在以下两个行为特点：
+
+1. **EventSource（SSE）不会向共享接收方推送 `StateChange`**：
+   - 主账号自己的 API Key 连接 `/jmap/eventsource` 时能正常收到 `StateChange` 事件。
+   - 共享接收方服务账号（`jmap-sorter@example.com`）只会持续收到 `event: ping` 心跳，即使补齐 `jmapEmailChanges`、`jmapMailboxChanges` 权限也不会收到共享账号的 `StateChange`。
+   - **建议配置**：在 Web 设置页（`/settings`）或 `.env` 中将 **`SCAN_INTERVAL`** 设为 **`30s`** 或 **`1m`**，并可选择关闭 **`JMAP_EVENTSOURCE`**（`false`）。定时增量轮询开销极低，且能稳定及时地捕获新归档邮件。
+
+2. **`Email/queryChanges` 可能将新移入 `Archive` 的邮件放在 `removed` 而非 `added` 中**：
+   - 实测将邮件移入共享 `Archive` 后，`totalEmails` 会递增、`queryState` 会前进，但 Stalwart 返回的 `Email/queryChanges` 里该邮件 ID 会出现在 `removed` 且 `added` 为空。
+   - **内置兼容**：`jmap-sorter` 已自动针对该情况做 `O(1)` 探测（必要时自动回退全量），**无需用户手动干预**，保持定时轮询开启即可。
 
 ---
 

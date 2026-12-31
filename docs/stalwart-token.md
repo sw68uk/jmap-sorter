@@ -106,7 +106,10 @@ JMAP_ACCOUNT_ID=<shared-account-id-for-alice>
 
 # Defense in depth on the application side as well
 ALLOWED_TARGETS=GitHub,Bank,Bank/HSBC,Bank/CMB,Finance/Bills
-JMAP_EVENTSOURCE=true
+# In Option A (shared account), Stalwart EventSource does not emit StateChange for shared accounts;
+# use short polling (e.g. SCAN_INTERVAL=30s or 1m) and optionally set JMAP_EVENTSOURCE=false.
+JMAP_EVENTSOURCE=false
+SCAN_INTERVAL=1m
 DRY_RUN=true
 ```
 
@@ -126,6 +129,21 @@ DRY_RUN=true
 If you choose not to set up a separate service account and mailbox sharing:
 - A `Replace`-mode API Key on your main account still strips sending (`EmailSubmission*`), deleting (`jmapEmailDestroy`), IMAP/SMTP/DAV, and all admin (`sys*`) privileges.
 - **Limitation**: Stalwart API Key permissions are method-level, so a compromised token **could** still call `Email/query`, `Email/get`, and `Email/set` on `INBOX`. Isolation to `Archive` and `["from", "mailboxIds"]` is then enforced **only** by `jmap-sorter` itself (hardcoded filters + `ALLOWED_TARGETS` + automated wire tests).
+
+---
+
+## Verified Stalwart Shared-Account Limitations & Recommended Settings
+
+When running **Option A** (dedicated service account + shared `Archive`), the following two Stalwart behaviors were verified against a live server:
+
+1. **JMAP EventSource (`SSE`) does not push `StateChange` to sharees**:
+   - The primary account's own API Key receives `StateChange` events normally on `/jmap/eventsource`.
+   - The service account (`jmap-sorter@example.com`) only receives periodic `event: ping` keep-alives, never `StateChange` events for the shared account (even with `jmapEmailChanges` and `jmapMailboxChanges` granted).
+   - **Recommended setting**: In the Web UI (`/settings`) or `.env`, set **`SCAN_INTERVAL`** to **`30s`** or **`1m`**, and optionally disable **`JMAP_EVENTSOURCE`** (`false`). Polling handles incremental checks cleanly and reliably with negligible overhead.
+
+2. **`Email/queryChanges` may place newly archived emails in `removed` instead of `added`**:
+   - Moving an email *into* the shared `Archive` increments `totalEmails` and advances `queryState`, yet Stalwart can report that email ID under `removed` with an empty `added` list.
+   - **Built-in handling**: `jmap-sorter` automatically detects this and probes those IDs in `O(1)` (falling back to a full scan only if needed), so **no manual action is required**—just keep polling enabled.
 
 ---
 
