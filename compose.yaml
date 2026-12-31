@@ -1,0 +1,23 @@
+services:
+  jmap-sorter:
+    image: ghcr.io/sw68uk/jmap-sorter:latest
+    # To build locally instead of pulling from GHCR, comment out `image:` above
+    # and uncomment the `build:` block below:
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    container_name: jmap-sorter
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - .env
+    volumes:
+      # Stores auth.json, rules.json, state.json, and history.json (mode 0600)
+      - ./data:/data
+    ports:
+      # Admin Web UI & API (STRICTLY localhost / LAN only)
+      - "127.0.0.1:8080:8080"
