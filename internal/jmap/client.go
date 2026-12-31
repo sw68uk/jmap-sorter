@@ -478,8 +478,9 @@ func (c *Client) CreateMailbox(ctx context.Context, parentID, name string) (Mail
 			"accountId": sess.AccountID,
 			"create": map[string]any{
 				createKey: map[string]any{
-					"name":     name,
-					"parentId": parentID,
+					"name":         name,
+					"parentId":     parentID,
+					"isSubscribed": true,
 				},
 			},
 		}, "mb0"},

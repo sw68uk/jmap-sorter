@@ -267,9 +267,13 @@ func probeSingleAccount(ctx context.Context, client *Client, acct SessionAccount
 				addCheck("Archive ACL (MOVE)", true, "fail", "对 Archive 缺少移动权限（需 mayAddItems 与 mayRemoveItems）")
 			}
 			if arch.MyRights.MayCreateChild {
-				addCheck("Archive ACL (mayCreateChild)", false, "pass", "允许自动创建 Archive 多级子文件夹")
+				if !arch.MyRights.MayShare {
+					addCheck("Archive ACL (mayCreateChild)", false, "warn", "已授予 mayCreateChild 但无 mayShare；建议关闭此项，改用规则表单内的「+ 新建并共享子目录...」创建")
+				} else {
+					addCheck("Archive ACL (mayCreateChild)", false, "pass", "允许自动创建 Archive 多级子文件夹")
+				}
 			} else {
-				addCheck("Archive ACL (mayCreateChild)", false, "warn", "无法自动创建子文件夹；如目标子目录已提前建好可忽略")
+				addCheck("Archive ACL (mayCreateChild)", false, "pass", "未授予 mayCreateChild（推荐：新建规则时可在页面内用原账号临时 API Key 创建并共享子目录）")
 			}
 		}
 	} else {
@@ -318,7 +322,7 @@ func probeSingleAccount(ctx context.Context, client *Client, acct SessionAccount
 	}
 
 	if archiveMB.ID != "" && archiveMB.MyRights == nil {
-		addCheck("Mailbox/set (create)", false, "warn", "无法通过 myRights 预判建目录权限；如启用自动建目录请确保授予 jmapMailboxCreate")
+		addCheck("Mailbox/set (create)", false, "warn", "无法通过 myRights 预判建目录权限；在受限共享模式下可使用规则表单内的「+ 新建并共享子目录...」创建")
 	}
 
 	p.HasRequiredPerm = allOK && p.ArchiveFound
