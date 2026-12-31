@@ -98,7 +98,12 @@ func DiscoverPublic(ctx context.Context, rawURL string) (DiscoverResult, error) 
 	var lastErr error
 
 	for _, cand := range candidates {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cand, nil)
+		parsedCand, err := ValidateExternalURL(cand)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedCand.String(), nil)
 		if err != nil {
 			lastErr = err
 			continue

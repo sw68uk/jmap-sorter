@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -148,23 +147,15 @@ func main() {
 		}
 	}
 
-	authMgr, creds, err := auth.Init(dataPath, baseCfg.CookieSecure)
+	authMgr, _, err := auth.Init(dataPath, baseCfg.CookieSecure)
 	if err != nil {
 		logger.Error("failed to initialize auth", "err", err)
 		os.Exit(1)
 	}
-	if appCfg.Initialized {
+	if appCfg.Initialized && !authMgr.NeedsSetup() {
 		authMgr.ClearBootstrapCredentials()
-		if creds.Generated {
-			fmt.Println("============================================================")
-			fmt.Println("jmap-sorter first-run admin credentials (printed ONCE):")
-			fmt.Printf("  ADMIN_USER:     %s\n", creds.Username)
-			fmt.Printf("  ADMIN_PASSWORD: %s\n", creds.Password)
-			fmt.Println("Only a salted PBKDF2-SHA256 hash is stored in auth.json (0600).")
-			fmt.Println("============================================================")
-		}
 	} else {
-		logger.Info("onboarding required: open the Web UI at /onboarding to complete initial setup")
+		logger.Info("setup required: open the Web UI at /onboarding to complete initial setup")
 	}
 
 	sr := sorter.New(runtimeCfg, client, st, logger)

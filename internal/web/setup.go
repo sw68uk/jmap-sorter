@@ -17,7 +17,7 @@ func (s *Server) handleOnboardingState(w http.ResponseWriter, r *http.Request) {
 	step1Done := s.step1Done
 	s.mu.RUnlock()
 
-	if initialized {
+	if initialized && !s.auth.NeedsSetup() {
 		writeJSON(w, http.StatusOK, map[string]any{"initialized": true})
 		return
 	}
@@ -25,6 +25,7 @@ func (s *Server) handleOnboardingState(w http.ResponseWriter, r *http.Request) {
 	_, loggedIn := s.currentSessionUser(r)
 	resp := map[string]any{
 		"initialized": false,
+		"jmapReady":   initialized,
 		"step1Done":   step1Done && loggedIn,
 		"username":    s.auth.Username(),
 	}
@@ -44,7 +45,7 @@ func (s *Server) handleOnboardingCredentials(w http.ResponseWriter, r *http.Requ
 	initialized := s.appCfg.Initialized
 	step1Done := s.step1Done
 	s.mu.RUnlock()
-	if initialized || step1Done {
+	if (initialized && !s.auth.NeedsSetup()) || step1Done {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "管理员账号已初始化，请在系统设置中修改"})
 		return
 	}
@@ -73,7 +74,11 @@ func (s *Server) handleOnboardingCredentials(w http.ResponseWriter, r *http.Requ
 	s.mu.Unlock()
 
 	s.setSessionCookie(w, r, token)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": s.auth.Username()})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"username":    s.auth.Username(),
+		"initialized": initialized,
+	})
 }
 
 func (s *Server) handleSetupDiscover(w http.ResponseWriter, r *http.Request) {

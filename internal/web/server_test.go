@@ -22,7 +22,9 @@ func TestWebAuthCSRFAndCSP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("auth.Init: %v", err)
 	}
-	authMgr.ClearBootstrapCredentials()
+	if err := authMgr.SetCredentialsOnboarding(creds.Username, creds.Password); err != nil {
+		t.Fatalf("SetCredentialsOnboarding: %v", err)
+	}
 
 	st, err := store.Open(dir, 50)
 	if err != nil {

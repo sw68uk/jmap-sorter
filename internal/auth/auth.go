@@ -38,6 +38,7 @@ type AuthFile struct {
 	Hash       string `json:"hash"`
 	Iterations int    `json:"iterations"`
 	Algorithm  string `json:"algorithm"`
+	Configured *bool  `json:"configured,omitempty"`
 }
 
 type Credentials struct {
@@ -101,7 +102,7 @@ func Init(dataDir string, cookieSecure bool) (*Manager, Credentials, error) {
 	}
 	password := base64.RawURLEncoding.EncodeToString(pwBytes)
 
-	af, err := buildAuthFile(username, password)
+	af, err := buildAuthFile(username, password, false)
 	if err != nil {
 		return nil, Credentials{}, err
 	}
@@ -126,7 +127,7 @@ func Init(dataDir string, cookieSecure bool) (*Manager, Credentials, error) {
 	}, nil
 }
 
-func buildAuthFile(username, password string) (AuthFile, error) {
+func buildAuthFile(username, password string, configured bool) (AuthFile, error) {
 	salt := make([]byte, saltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return AuthFile{}, fmt.Errorf("generate salt: %w", err)
@@ -141,7 +142,19 @@ func buildAuthFile(username, password string) (AuthFile, error) {
 		Hash:       base64.StdEncoding.EncodeToString(hash),
 		Iterations: pbkdf2Iterations,
 		Algorithm:  pbkdf2Algorithm,
+		Configured: &configured,
 	}, nil
+}
+
+// NeedsSetup returns true when auth.json was auto-generated and has not yet been confirmed by the user.
+func (m *Manager) NeedsSetup() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.auth.Configured == nil {
+		// Backward compatibility: pre-existing auth.json files without the field are treated as configured.
+		return false
+	}
+	return !*m.auth.Configured
 }
 
 func newManager(authPath string, af AuthFile, cookieSecure bool) (*Manager, error) {
@@ -239,7 +252,7 @@ func validateCredentialsInput(username, password string) (string, string, error)
 }
 
 func (m *Manager) persistCredentials(username, password string) error {
-	af, err := buildAuthFile(username, password)
+	af, err := buildAuthFile(username, password, true)
 	if err != nil {
 		return err
 	}

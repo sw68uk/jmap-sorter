@@ -70,7 +70,7 @@ func NewServerWithOptions(opts ServerOptions) (*Server, error) {
 		masterKey:    opts.MasterKey,
 		baseCfg:      opts.BaseCfg,
 		appCfg:       opts.AppConfig,
-		step1Done:    opts.AppConfig.Initialized,
+		step1Done:    opts.AppConfig.Initialized && !opts.Auth.NeedsSetup(),
 		allowedCache: allowed,
 		assets:       sub,
 		mux:          http.NewServeMux(),
@@ -191,8 +191,12 @@ func (s *Server) requireSessionAsset(name, contentType string) http.HandlerFunc 
 	}
 }
 
+func (s *Server) needsOnboarding() bool {
+	return !s.isInitialized() || s.auth.NeedsSetup()
+}
+
 func (s *Server) handleOnboardingPage(w http.ResponseWriter, r *http.Request) {
-	if s.isInitialized() {
+	if !s.needsOnboarding() {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
@@ -200,7 +204,7 @@ func (s *Server) handleOnboardingPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
-	if !s.isInitialized() {
+	if s.needsOnboarding() {
 		http.Redirect(w, r, "/onboarding", http.StatusFound)
 		return
 	}
@@ -212,7 +216,7 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleIndexPage(w http.ResponseWriter, r *http.Request) {
-	if !s.isInitialized() {
+	if s.needsOnboarding() {
 		http.Redirect(w, r, "/onboarding", http.StatusFound)
 		return
 	}
@@ -224,7 +228,7 @@ func (s *Server) handleIndexPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {
-	if !s.isInitialized() {
+	if s.needsOnboarding() {
 		http.Redirect(w, r, "/onboarding", http.StatusFound)
 		return
 	}

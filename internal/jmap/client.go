@@ -164,6 +164,9 @@ func NewClient(sessionURL, accountID string, auth AuthOptions) *Client {
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
 		}
+		if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+			return fmt.Errorf("blocked redirect to unsupported scheme %q", req.URL.Scheme)
+		}
 		orig := via[0].URL
 		if !strings.EqualFold(req.URL.Host, orig.Host) || (orig.Scheme == "https" && req.URL.Scheme != "https") {
 			req.Header.Del("Authorization")
@@ -172,6 +175,7 @@ func NewClient(sessionURL, accountID string, auth AuthOptions) *Client {
 	}
 
 	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
+	baseTransport.DialContext = newHardenedDialer().DialContext
 	baseTransport.ResponseHeaderTimeout = 30 * time.Second
 
 	return &Client{
@@ -205,7 +209,11 @@ func (c *Client) Session() Session {
 }
 
 func (c *Client) Discover(ctx context.Context) (Session, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.sessionURL, nil)
+	parsedURL, err := ValidateExternalURL(c.sessionURL)
+	if err != nil {
+		return Session{}, fmt.Errorf("invalid jmap session URL: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedURL.String(), nil)
 	if err != nil {
 		return Session{}, err
 	}

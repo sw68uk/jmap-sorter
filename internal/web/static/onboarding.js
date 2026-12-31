@@ -167,10 +167,14 @@
     const btn = document.getElementById("btn-step-1");
     btn.disabled = true;
     try {
-      await postJSON("/api/onboarding/credentials", {
+      const res = await postJSON("/api/onboarding/credentials", {
         username: els.obUser.value.trim(),
         password: els.obPass.value,
       });
+      if (res.initialized) {
+        window.location.assign("/");
+        return;
+      }
       goToStep(2);
       els.obBaseURL.focus();
     } catch (err) {
