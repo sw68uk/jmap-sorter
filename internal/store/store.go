@@ -18,12 +18,14 @@ type RulesFile struct {
 }
 
 type StateFile struct {
-	QueryState         string    `json:"queryState"`
-	RulesRevision      int64     `json:"rulesRevision"`
-	NeedsFullScan      bool      `json:"needsFullScan"`
-	LastScanAt         time.Time `json:"lastScanAt"`
-	LastScanDurationMs int64     `json:"lastScanDurationMs"`
-	LastError          string    `json:"lastError"`
+	QueryState            string    `json:"queryState"`
+	RulesRevision         int64     `json:"rulesRevision"`
+	NeedsFullScan         bool      `json:"needsFullScan"`
+	LastArchiveTotal      int       `json:"lastArchiveTotal"`
+	LastArchiveTotalKnown bool      `json:"lastArchiveTotalKnown"`
+	LastScanAt            time.Time `json:"lastScanAt"`
+	LastScanDurationMs    int64     `json:"lastScanDurationMs"`
+	LastError             string    `json:"lastError"`
 }
 
 // HistoryEntry stores metadata only. Never store subject, body, or raw headers.

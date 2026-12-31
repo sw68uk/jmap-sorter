@@ -675,3 +675,142 @@ func TestSharedArchiveRightsAndGhostFolderGuard(t *testing.T) {
 		t.Fatalf("expected 2 failed diagnostics for read-only and missing unshared folders, got %+v", sr.Status().Progress)
 	}
 }
+
+type emptyAddedQueryChangesJMAP struct {
+	*fakeJMAP
+}
+
+func (e *emptyAddedQueryChangesJMAP) QueryChanges(_ context.Context, _, sinceState string, _ int) (jmap.QueryChangesResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return jmap.QueryChangesResult{
+		OldQueryState: sinceState,
+		NewQueryState: e.curStateLocked(),
+		AddedIDs:      nil,
+	}, nil
+}
+
+func (e *emptyAddedQueryChangesJMAP) GetMailboxes(context.Context) ([]jmap.Mailbox, string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cp := make([]jmap.Mailbox, len(e.mailboxes))
+	copy(cp, e.mailboxes)
+	for i := range cp {
+		if cp[i].ID == "archive" {
+			cp[i].TotalEmails = len(e.mailboxIDsLocked("archive"))
+		}
+	}
+	return cp, "mb1", nil
+}
+
+func TestIncrementalFallsBackWhenQueryChangesMissesAddedEmails(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 50)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	rev, _, err := st.SaveRules([]rules.Rule{
+		{ID: "gh", Enabled: true, MatchMode: rules.MatchDomainAndSubdomains, Pattern: "github.com", Target: "Archive/GitHub"},
+	})
+	if err != nil {
+		t.Fatalf("SaveRules: %v", err)
+	}
+	if err := st.SaveState(store.StateFile{
+		QueryState:            "s1",
+		RulesRevision:         rev,
+		LastArchiveTotal:      0,
+		LastArchiveTotalKnown: true,
+	}); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+
+	base := newFakeJMAP()
+	base.mailboxes = append(base.mailboxes, jmap.Mailbox{ID: "mb-gh", Name: "GitHub", ParentID: "archive"})
+	base.addEmail("e1", "noreply@github.com", 10, "archive")
+	base.addEmail("e2", "bot@ci.github.com", 20, "archive")
+	// Advance state past s1.
+	fake := &emptyAddedQueryChangesJMAP{fakeJMAP: base}
+
+	sr := New(config.Config{BatchSize: 10, HistoryLimit: 50}, fake, st, nil)
+	if err := sr.RunOnce(context.Background(), ModeAuto, false); err != nil {
+		t.Fatalf("RunOnce auto: %v", err)
+	}
+	if fake.emails["e1"].mailboxes["archive"] || fake.emails["e2"].mailboxes["archive"] {
+		t.Fatalf("expected both emails moved despite empty QueryChanges addedIDs")
+	}
+	if got := st.GetState().LastArchiveTotal; got != 0 {
+		t.Fatalf("expected LastArchiveTotal=0 after moving all 2 emails, got %d", got)
+	}
+}
+
+type invertedRemovedQueryChangesJMAP struct {
+	*fakeJMAP
+	invertedIDs []string
+}
+
+func (e *invertedRemovedQueryChangesJMAP) QueryChanges(_ context.Context, _, sinceState string, _ int) (jmap.QueryChangesResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return jmap.QueryChangesResult{
+		OldQueryState: sinceState,
+		NewQueryState: e.curStateLocked(),
+		RemovedIDs:    append([]string(nil), e.invertedIDs...),
+		AddedIDs:      nil,
+	}, nil
+}
+
+func (e *invertedRemovedQueryChangesJMAP) GetMailboxes(context.Context) ([]jmap.Mailbox, string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cp := make([]jmap.Mailbox, len(e.mailboxes))
+	copy(cp, e.mailboxes)
+	for i := range cp {
+		if cp[i].ID == "archive" {
+			cp[i].TotalEmails = len(e.mailboxIDsLocked("archive"))
+		}
+	}
+	return cp, "mb1", nil
+}
+
+func TestIncrementalHandlesStalwartRemovedInsteadOfAddedInO1(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 50)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	rev, _, err := st.SaveRules([]rules.Rule{
+		{ID: "gh", Enabled: true, MatchMode: rules.MatchDomainAndSubdomains, Pattern: "github.com", Target: "Archive/GitHub"},
+	})
+	if err != nil {
+		t.Fatalf("SaveRules: %v", err)
+	}
+	if err := st.SaveState(store.StateFile{
+		QueryState:            "s1",
+		RulesRevision:         rev,
+		LastArchiveTotal:      1,
+		LastArchiveTotalKnown: true,
+	}); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+
+	base := newFakeJMAP()
+	base.mailboxes = append(base.mailboxes, jmap.Mailbox{ID: "mb-gh", Name: "GitHub", ParentID: "archive"})
+	base.addEmail("unmatched-old", "friend@other.example", 1, "archive")
+	base.addEmail("fecuaabjav", "noreply@github.com", 2, "archive")
+	fake := &invertedRemovedQueryChangesJMAP{
+		fakeJMAP:    base,
+		invertedIDs: []string{"fecuaabjav"},
+	}
+
+	sr := New(config.Config{BatchSize: 10, HistoryLimit: 50}, fake, st, nil)
+	if err := sr.RunOnce(context.Background(), ModeAuto, false); err != nil {
+		t.Fatalf("RunOnce auto: %v", err)
+	}
+	if fake.queryPageCalls != 0 {
+		t.Fatalf("expected O(1) incremental move without full scan, got queryPageCalls=%d", fake.queryPageCalls)
+	}
+	if fake.emails["fecuaabjav"].mailboxes["archive"] {
+		t.Fatalf("expected inverted-removed email fecuaabjav to be moved out of Archive")
+	}
+	if !fake.emails["unmatched-old"].mailboxes["archive"] {
+		t.Fatalf("expected unmatched-old to stay in Archive")
+	}
+}

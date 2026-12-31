@@ -878,9 +878,18 @@ func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sour
 		updateRootState = true
 
 		if !doFull {
-			s.logger.Info("scan started", "mode", mode, "strategy", "incremental", "dryRun", dryRun, "rulesRev", startRulesRev, "sinceState", st.QueryState, "batchSize", batchSize)
+			s.logger.Info("scan started",
+				"mode", mode,
+				"strategy", "incremental",
+				"dryRun", dryRun,
+				"rulesRev", startRulesRev,
+				"sinceState", st.QueryState,
+				"archiveTotal", archive.TotalEmails,
+				"lastArchiveTotal", st.LastArchiveTotal,
+				"batchSize", batchSize,
+			)
 			var fellBack bool
-			finalQueryState, prog, fellBack, err = s.runIncremental(ctx, client, archive.ID, "Archive", st.QueryState, batchSize, matcher, folders, dryRun)
+			finalQueryState, prog, fellBack, err = s.runIncremental(ctx, client, archive.ID, "Archive", st.QueryState, archive.TotalEmails, st.LastArchiveTotal, st.LastArchiveTotalKnown, batchSize, matcher, folders, dryRun)
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					return err
@@ -965,6 +974,12 @@ func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sour
 			newState.QueryState = finalQueryState
 			newState.RulesRevision = startRulesRev
 			newState.NeedsFullScan = false
+			remaining := archive.TotalEmails - prog.Moved
+			if remaining < 0 {
+				remaining = 0
+			}
+			newState.LastArchiveTotal = remaining
+			newState.LastArchiveTotalKnown = true
 		}
 	}
 	return s.store.SaveState(newState)
@@ -999,6 +1014,9 @@ func (s *Sorter) runIncremental(
 	archiveID string,
 	sourcePath string,
 	sinceState string,
+	archiveTotal int,
+	lastArchiveTotal int,
+	lastArchiveTotalKnown bool,
 	batchSize int,
 	matcher *rules.Matcher,
 	folders *folderResolver,
@@ -1011,6 +1029,15 @@ func (s *Sorter) runIncremental(
 		return "", prog, false, err
 	}
 	if latestState == sinceState {
+		if lastArchiveTotalKnown && archiveTotal > lastArchiveTotal {
+			s.logger.Info("archive totalEmails increased while queryState unchanged; falling back to full scan",
+				"folder", sourcePath,
+				"queryState", sinceState,
+				"lastArchiveTotal", lastArchiveTotal,
+				"archiveTotal", archiveTotal,
+			)
+			return "", prog, true, nil
+		}
 		s.logger.Info("incremental scan skipped (state unchanged)", "folder", sourcePath, "queryState", sinceState)
 		return sinceState, prog, false, nil
 	}
@@ -1036,15 +1063,29 @@ func (s *Sorter) runIncremental(
 		"newState", qc.NewQueryState,
 		"added", len(qc.AddedIDs),
 		"removed", len(qc.RemovedIDs),
+		"lastArchiveTotal", lastArchiveTotal,
+		"archiveTotal", archiveTotal,
 	)
 
-	if len(qc.AddedIDs) > 0 {
-		for i := 0; i < len(qc.AddedIDs); i += batchSize {
+	// Workaround for Stalwart Email/queryChanges bug where newly moved-in emails may appear in `removed` with empty `added`.
+	candidateIDs := append([]string(nil), qc.AddedIDs...)
+	if len(qc.AddedIDs) == 0 && len(qc.RemovedIDs) > 0 && (!lastArchiveTotalKnown || archiveTotal >= lastArchiveTotal) {
+		s.logger.Info("queryChanges returned removed IDs with empty added; probing removed IDs in Archive root",
+			"folder", sourcePath,
+			"count", len(qc.RemovedIDs),
+			"lastArchiveTotal", lastArchiveTotal,
+			"archiveTotal", archiveTotal,
+		)
+		candidateIDs = append(candidateIDs, qc.RemovedIDs...)
+	}
+
+	if len(candidateIDs) > 0 {
+		for i := 0; i < len(candidateIDs); i += batchSize {
 			if ctx.Err() != nil {
 				return "", prog, false, ctx.Err()
 			}
-			end := min(i+batchSize, len(qc.AddedIDs))
-			chunk := qc.AddedIDs[i:end]
+			end := min(i+batchSize, len(candidateIDs))
+			chunk := candidateIDs[i:end]
 			emails, _, err := client.GetEmails(ctx, chunk)
 			if err != nil {
 				return "", prog, false, err
@@ -1054,6 +1095,18 @@ func (s *Sorter) runIncremental(
 			}
 			s.setProgress(prog)
 		}
+	}
+
+	// Only fall back to full scan if Archive gained emails and neither added nor removed probes saw them.
+	if len(qc.AddedIDs) == 0 && prog.Scanned == 0 && lastArchiveTotalKnown && archiveTotal > lastArchiveTotal {
+		s.logger.Info("queryChanges reported no reachable additions but archive totalEmails increased; falling back to full scan",
+			"folder", sourcePath,
+			"oldState", qc.OldQueryState,
+			"newState", qc.NewQueryState,
+			"lastArchiveTotal", lastArchiveTotal,
+			"archiveTotal", archiveTotal,
+		)
+		return "", prog, true, nil
 	}
 
 	return qc.NewQueryState, prog, false, nil

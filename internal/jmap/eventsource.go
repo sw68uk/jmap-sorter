@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -142,13 +143,16 @@ func (c *Client) streamEventSourceOnce(
 			Changed map[string]map[string]string `json:"changed"`
 		}
 		if err := json.Unmarshal([]byte(data), &payload); err != nil {
+			slog.Warn("JMAP EventSource failed to decode state event", "err", err)
 			return
 		}
 		if acctChanges, ok := payload.Changed[accountID]; ok {
 			if newState, ok := acctChanges["Email"]; ok && newState != "" {
 				onEmailState(newState)
+				return
 			}
 		}
+		slog.Info("JMAP EventSource ignored state event", "expectedAccount", accountID, "changed", payload.Changed)
 	})
 }
 

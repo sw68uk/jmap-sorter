@@ -90,12 +90,13 @@ type MailboxRights struct {
 }
 
 type Mailbox struct {
-	ID        string                    `json:"id"`
-	Name      string                    `json:"name"`
-	ParentID  string                    `json:"parentId"`
-	Role      string                    `json:"role"`
-	MyRights  *MailboxRights            `json:"myRights,omitempty"`
-	ShareWith map[string]*MailboxRights `json:"shareWith,omitempty"`
+	ID          string                    `json:"id"`
+	Name        string                    `json:"name"`
+	ParentID    string                    `json:"parentId"`
+	Role        string                    `json:"role"`
+	TotalEmails int                       `json:"totalEmails"`
+	MyRights    *MailboxRights            `json:"myRights,omitempty"`
+	ShareWith   map[string]*MailboxRights `json:"shareWith,omitempty"`
 }
 
 type EmailAddress struct {
@@ -419,7 +420,7 @@ func (c *Client) GetMailboxes(ctx context.Context) ([]Mailbox, string, error) {
 	resps, err := c.call(ctx, [][]any{
 		{"Mailbox/get", map[string]any{
 			"accountId":  sess.AccountID,
-			"properties": []string{"id", "name", "parentId", "role", "myRights"},
+			"properties": []string{"id", "name", "parentId", "role", "totalEmails", "myRights"},
 		}, "m0"},
 	})
 	if err != nil {
