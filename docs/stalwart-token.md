@@ -40,15 +40,14 @@ Create a low-privilege account in Stalwart (**Management → Directory → Accou
         "jmapEmailQuery": true,
         "jmapEmailQueryChanges": true,
         "jmapEmailGet": true,
-        "jmapEmailUpdate": true,
-        "jmapMailboxCreate": true
+        "jmapEmailUpdate": true
       }
     }
   }
   ```
 
   - **`authenticate` is required** so the account can sign in over JMAP at all.
-  - **`jmapMailboxCreate` is optional** — omit it if you pre-create all target `Archive/<subfolder>` mailboxes manually (or run permanently in `DRY_RUN=true`).
+  - **`jmapMailboxCreate` is NOT needed** when using the built-in **"Create & Share Subfolder"** panel in the Web UI (and is omitted above so the service account cannot create unshared ghost subfolders).
   - Omit `jmapEmailUpdate` as well if you only use `DRY_RUN=true`.
   - If your Stalwart release exposes separate session / EventSource permissions in `Replace` mode, include only those as needed.
   - Everything else (`imapAuthenticate`, `pop3*`, `emailSend`, `smtp*`, `sieve*`, `dav*`, `jmapEmailCreate`, `jmapEmailDestroy`, `jmapEmailSubmission*`, `jmapMailboxUpdate`, `jmapMailboxDestroy`, `jmapBlob*`, `jmapIdentity*`, `jmapSieveScript*`, `impersonate`, `sys*`) stays **denied** at the account level.
@@ -67,14 +66,17 @@ Grant only the minimum per-mailbox rights:
 | `mayReadItems` | `l` + `r` | **Yes** | Look up `Archive` and read message metadata (`from`, `mailboxIds`) |
 | `mayAddItems` | `i` | **Yes** | Add matched messages into target `Archive/<subfolder>` |
 | `mayRemoveItems` | `t` / `e` | **Yes** | Remove matched messages from source folder to complete MOVE |
-| `mayCreateChild` | `k` | Optional | Auto-create missing `Archive/<subfolder>` *(omit if you pre-create subfolders)* |
+| `mayCreateChild` | `k` | No (optional) | Not needed when creating & sharing subfolders from the Web UI (`POST /api/mailboxes/create-shared`) |
 | `maySetSeen` | `s` | **No** | Do not allow altering read/unread flags |
 | `maySetKeywords` | `w` | **No** | Do not allow altering stars/tags |
 | `mayDelete` / `mayRename` | `x` | **No** | Do not allow deleting or renaming `Archive` itself |
 | `mayAdmin` | `a` | **No** | Do not allow changing ACLs |
 | `maySubmit` | — | **No** | Do not allow sending mail as `alice@example.com` |
 
-> **Subfolder inheritance check**: Verify in your Stalwart version whether existing subfolders under `Archive` inherit the share ACL automatically; if not, share each existing `Archive/<subfolder>` you want `jmap-sorter` to move into or reorganize. Also note that `mayRemoveItems` in some servers also permits deleting messages within that shared `Archive` folder (never `INBOX`).
+> **Important subfolder behavior in Stalwart**: New child mailboxes created by `jmap-sorter` under a shared `Archive` do **not** automatically inherit `shareWith` rights from `Archive` (leading to `You are not allowed to add messages to mailbox ...`). For this reason:
+> 1. Leave **`jmapMailboxCreate` (`mayCreateChild`) OFF** on `jmap-sorter@example.com`.
+> 2. Use the built-in **"Create & Share Subfolder"** panel in the `jmap-sorter` Web UI (providing your primary account's temporary API Key **held only in browser memory** and cleared on refresh), which creates multi-level subfolders under `Archive` and grants `mayReadItems + mayAddItems + mayRemoveItems` cleanly.
+> 3. The Web UI rule editor restricts selection strictly to verified writable folders (`mayAddItems == true`).
 
 ### Step 3: Create an API Key on `jmap-sorter@example.com`
 Do **not** create the API Key on `alice@example.com`. Create it on **`jmap-sorter@example.com`**:

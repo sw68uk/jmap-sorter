@@ -1,6 +1,7 @@
 (() => {
   "use strict";
 
+  const NEW_FOLDER_OPTION = "__new__";
   const MODE_LABELS = {
     domain_and_subdomains: "主域及子域名",
     exact: "精确邮箱",
@@ -17,6 +18,9 @@
   };
 
   let rulesState = [];
+  let writableFolders = [];
+  let folderDetails = [];
+  let ownerApiKeyMemory = "";
   let monitoringEnabled = false;
   let enabledRuleCount = 0;
   let pollTimer = null;
@@ -51,12 +55,20 @@
     ruleMode: document.getElementById("rule-mode"),
     rulePattern: document.getElementById("rule-pattern"),
     ruleTarget: document.getElementById("rule-target"),
+    btnRefreshFolders: document.getElementById("btn-refresh-folders"),
     ruleEnabled: document.getElementById("rule-enabled"),
     ruleSubmit: document.getElementById("rule-submit"),
     ruleCancel: document.getElementById("rule-cancel"),
     matchPreview: document.getElementById("match-preview"),
     rulesTbody: document.getElementById("rules-tbody"),
     historyTbody: document.getElementById("history-tbody"),
+    newFolderBox: document.getElementById("new-folder-box"),
+    newFolderPath: document.getElementById("new-folder-path"),
+    ownerKeyWrap: document.getElementById("owner-key-wrap"),
+    ownerApiKey: document.getElementById("owner-api-key"),
+    ownerKeySavedRow: document.getElementById("owner-key-saved-row"),
+    btnClearOwnerKey: document.getElementById("btn-clear-owner-key"),
+    shareePrincipal: document.getElementById("sharee-principal"),
     scanButtons: [
       document.getElementById("btn-scan-auto"),
       document.getElementById("btn-scan-auto-dry"),
@@ -157,8 +169,48 @@
     els.rulePattern.disabled = lockRules;
     els.ruleTarget.disabled = lockRules;
     els.ruleEnabled.disabled = lockRules;
+    els.newFolderPath.disabled = lockRules;
+    els.ownerApiKey.disabled = lockRules;
+    els.shareePrincipal.disabled = lockRules;
+    els.btnClearOwnerKey.disabled = lockRules;
     els.ruleSubmit.disabled = lockRules;
     els.ruleCancel.disabled = lockRules;
+    updateNewFolderBox();
+  }
+
+  function updateNewFolderBox() {
+    const isCreating = els.ruleTarget.value === NEW_FOLDER_OPTION;
+    els.newFolderBox.classList.toggle("hidden", !isCreating);
+    els.newFolderPath.required = isCreating;
+    const hasKey = Boolean(ownerApiKeyMemory);
+    els.ownerKeyWrap.classList.toggle("hidden", hasKey);
+    els.ownerKeySavedRow.classList.toggle("hidden", !hasKey);
+  }
+
+  function renderFolderSelectors() {
+    const prev = els.ruleTarget.value;
+    clearChildren(els.ruleTarget);
+
+    writableFolders.forEach((fullPath) => {
+      const opt = document.createElement("option");
+      opt.value = fullPath;
+      opt.textContent = fullPath;
+      els.ruleTarget.appendChild(opt);
+    });
+
+    const newOpt = document.createElement("option");
+    newOpt.value = NEW_FOLDER_OPTION;
+    newOpt.textContent = "+ 新建并共享子目录...";
+    els.ruleTarget.appendChild(newOpt);
+
+    if (prev === NEW_FOLDER_OPTION || writableFolders.includes(prev)) {
+      els.ruleTarget.value = prev;
+    } else if (writableFolders.length > 0) {
+      els.ruleTarget.value = writableFolders[0];
+    } else {
+      els.ruleTarget.value = NEW_FOLDER_OPTION;
+    }
+    updateNewFolderBox();
   }
 
   function renderReorgScopeOptions(folders) {
@@ -209,6 +261,9 @@
     els.stLastResult.textContent = st.lastResult || "";
 
     renderReorgScopeOptions(st.archiveFolders || []);
+    writableFolders = st.writableFolders || [];
+    folderDetails = st.folderDetails || [];
+    renderFolderSelectors();
 
     if (st.running) {
       const modeLabel = st.runMode === "reorganize"
@@ -382,10 +437,17 @@
     els.ruleName.value = "";
     els.ruleMode.value = "domain_and_subdomains";
     els.rulePattern.value = "";
-    els.ruleTarget.value = "";
+    els.newFolderPath.value = "";
+    renderFolderSelectors();
+    if (writableFolders.length > 0) {
+      els.ruleTarget.value = writableFolders[0];
+    } else {
+      els.ruleTarget.value = NEW_FOLDER_OPTION;
+    }
     els.ruleEnabled.checked = true;
     els.ruleSubmit.textContent = "添加并保存";
     els.ruleCancel.classList.add("hidden");
+    updateNewFolderBox();
     updateMatchPreview();
   }
 
@@ -397,8 +459,14 @@
     els.ruleName.value = r.name || "";
     els.ruleMode.value = r.matchMode || "domain_and_subdomains";
     els.rulePattern.value = r.pattern || "";
-    const rawTarget = (r.target || "").startsWith("Archive/") ? r.target.slice("Archive/".length) : (r.target || "");
-    els.ruleTarget.value = rawTarget;
+    renderFolderSelectors();
+    if (r.target && !writableFolders.includes(r.target)) {
+      const missingOpt = document.createElement("option");
+      missingOpt.value = r.target;
+      missingOpt.textContent = `${r.target}（当前不可写/未共享）`;
+      els.ruleTarget.appendChild(missingOpt);
+    }
+    els.ruleTarget.value = r.target || "";
     els.ruleEnabled.checked = Boolean(r.enabled);
     els.ruleSubmit.textContent = "保存修改";
     els.ruleCancel.classList.remove("hidden");
@@ -526,29 +594,111 @@
   els.rulePattern.addEventListener("input", updateMatchPreview);
   els.ruleCancel.addEventListener("click", resetForm);
 
-  els.ruleForm.addEventListener("submit", (e) => {
+  els.ruleTarget.addEventListener("change", () => {
+    updateNewFolderBox();
+    if (els.ruleTarget.value === NEW_FOLDER_OPTION) {
+      els.newFolderPath.focus();
+    }
+  });
+
+  els.ruleForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (monitoringEnabled) return;
     let target = els.ruleTarget.value.trim();
-    if (target.startsWith("Archive/")) {
-      target = target.slice("Archive/".length);
+
+    if (target === NEW_FOLDER_OPTION) {
+      const targetPath = els.newFolderPath.value.trim();
+      if (!targetPath) {
+        showMsg(els.errorBanner, "请输入要新建的子目录路径");
+        els.newFolderPath.focus();
+        return;
+      }
+      const typedKey = els.ownerApiKey.value.trim();
+      if (typedKey) ownerApiKeyMemory = typedKey;
+      if (!ownerApiKeyMemory) {
+        showMsg(els.errorBanner, "缺少原账号临时 API Key，请在下方输入");
+        els.ownerApiKey.focus();
+        return;
+      }
+
+      els.ruleSubmit.disabled = true;
+      showMsg(els.errorBanner, "");
+      try {
+        const created = await apiFetch("/api/mailboxes/create-shared", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ownerApiKey: ownerApiKeyMemory,
+            targetPath,
+            shareePrincipalId: els.shareePrincipal.value.trim(),
+          }),
+        });
+        writableFolders = created.writableFolders || [];
+        folderDetails = created.folderDetails || [];
+        renderReorgScopeOptions(created.archiveFolders || []);
+        target = created.result && created.result.targetPath ? created.result.targetPath : "";
+        if (!target) {
+          throw new Error("创建目录后未返回有效目标路径");
+        }
+        els.newFolderPath.value = "";
+        els.ownerApiKey.value = "";
+        renderFolderSelectors();
+        els.ruleTarget.value = target;
+        updateNewFolderBox();
+      } catch (err) {
+        showMsg(els.errorBanner, err.message);
+        els.ruleSubmit.disabled = false;
+        return;
+      } finally {
+        els.ruleSubmit.disabled = monitoringEnabled;
+      }
+    }
+
+    if (!target) {
+      showMsg(els.errorBanner, "请先选择可写入的目标文件夹");
+      return;
     }
     const entry = {
       id: els.ruleId.value.trim(),
       name: els.ruleName.value.trim(),
       matchMode: els.ruleMode.value,
       pattern: els.rulePattern.value.trim(),
-      target: target ? `Archive/${target}` : "",
+      target,
       enabled: els.ruleEnabled.checked,
     };
     const copy = rulesState.slice();
     if (editingIndex >= 0) {
       copy[editingIndex] = entry;
-      persistRules(copy, "规则已更新");
+      await persistRules(copy, `规则已更新（目标 ${target}）`);
     } else {
       copy.push(entry);
-      persistRules(copy, "规则已添加");
+      await persistRules(copy, `规则已添加（目标 ${target}）`);
     }
+  });
+
+  els.btnRefreshFolders.addEventListener("click", async () => {
+    showMsg(els.errorBanner, "");
+    els.btnRefreshFolders.disabled = true;
+    try {
+      const data = await apiFetch("/api/mailboxes/refresh", { method: "POST" });
+      writableFolders = data.writableFolders || [];
+      folderDetails = data.folderDetails || [];
+      renderFolderSelectors();
+      renderReorgScopeOptions(data.archiveFolders || []);
+      applyControlLocks();
+      showMsg(els.globalMsg, `已刷新目录，共 ${writableFolders.length} 个可写入子目录`);
+    } catch (err) {
+      showMsg(els.errorBanner, err.message);
+    } finally {
+      els.btnRefreshFolders.disabled = false;
+    }
+  });
+
+  els.btnClearOwnerKey.addEventListener("click", () => {
+    ownerApiKeyMemory = "";
+    els.ownerApiKey.value = "";
+    updateNewFolderBox();
+    els.ownerApiKey.focus();
   });
 
   document.getElementById("btn-scan-auto").addEventListener("click", () => triggerScan("auto", false));
@@ -567,5 +717,6 @@
   });
 
   updateMatchPreview();
+  updateNewFolderBox();
   loadInitial();
 })();

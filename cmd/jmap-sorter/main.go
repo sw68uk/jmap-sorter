@@ -165,9 +165,18 @@ func main() {
 		if err := sr.StartMonitor(); err != nil {
 			logger.Warn("monitoring could not auto-start", "err", err)
 		}
-	} else if appCfg.MonitoringEnabled && sr.EnabledRuleCount() == 0 {
-		appCfg.MonitoringEnabled = false
-		_ = store.SaveAppConfig(dataPath, appCfg)
+	} else {
+		if appCfg.MonitoringEnabled && sr.EnabledRuleCount() == 0 {
+			appCfg.MonitoringEnabled = false
+			_ = store.SaveAppConfig(dataPath, appCfg)
+		}
+		if appCfg.Initialized {
+			go func() {
+				refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				_ = sr.RefreshMailboxes(refreshCtx)
+			}()
+		}
 	}
 
 	webSrv, err := web.NewServerWithOptions(web.ServerOptions{

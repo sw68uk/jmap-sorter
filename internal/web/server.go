@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -136,6 +137,8 @@ func (s *Server) routes() {
 	// Runtime APIs
 	s.mux.HandleFunc("GET /api/status", s.requireSessionAPI(s.handleGetStatus))
 	s.mux.HandleFunc("POST /api/monitor", s.requireSessionAPI(s.requireSameOrigin(s.handleSetMonitor)))
+	s.mux.HandleFunc("POST /api/mailboxes/refresh", s.requireSessionAPI(s.requireSameOrigin(s.handleRefreshMailboxes)))
+	s.mux.HandleFunc("POST /api/mailboxes/create-shared", s.requireSessionAPI(s.requireSameOrigin(s.handleCreateSharedMailbox)))
 	s.mux.HandleFunc("GET /api/rules", s.requireSessionAPI(s.handleGetRules))
 	s.mux.HandleFunc("PUT /api/rules", s.requireSessionAPI(s.requireSameOrigin(s.handlePutRules)))
 	s.mux.HandleFunc("POST /api/scan", s.requireSessionAPI(s.requireSameOrigin(s.handleTriggerScan)))
@@ -390,6 +393,18 @@ func (s *Server) handlePutRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.sorter.MailboxesSynced() {
+		writable := s.sorter.WritableFolders()
+		for _, rule := range normalized {
+			if !slices.Contains(writable, rule.Target) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": "目标文件夹 " + rule.Target + " 不存在或缺少 mayAddItems 写入权限，请先在页面下方创建并共享该目录",
+				})
+				return
+			}
+		}
+	}
+
 	rev, changed, err := s.store.SaveRules(normalized)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save rules"})
@@ -460,6 +475,91 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 		"mode":       mode,
 		"dryRun":     req.DryRun,
 		"sourcePath": sourcePath,
+	})
+}
+
+func (s *Server) handleRefreshMailboxes(w http.ResponseWriter, r *http.Request) {
+	if !s.isInitialized() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": sorter.ErrNotConfigured.Error()})
+		return
+	}
+	if err := s.sorter.RefreshMailboxes(r.Context()); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "刷新目录失败: " + err.Error()})
+		return
+	}
+	st := s.sorter.Status()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                      true,
+		"writableFolders":         st.WritableFolders,
+		"folderDetails":           st.FolderDetails,
+		"archiveFolders":          st.ArchiveFolders,
+		"archiveSharedRestricted": st.ArchiveSharedRestricted,
+	})
+}
+
+func (s *Server) handleCreateSharedMailbox(w http.ResponseWriter, r *http.Request) {
+	if !s.isInitialized() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": sorter.ErrNotConfigured.Error()})
+		return
+	}
+
+	var req struct {
+		OwnerAPIKey       string `json:"ownerApiKey"`
+		TargetPath        string `json:"targetPath"`
+		ShareePrincipalID string `json:"shareePrincipalId"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	// Normalize relative path (allow omitting Archive/) and validate against traversal & ALLOWED_TARGETS.
+	normRule, err := rules.NormalizeAndValidate(rules.Rule{
+		MatchMode: rules.MatchDomainAndSubdomains,
+		Pattern:   "example.com",
+		Target:    req.TargetPath,
+	}, s.getAllowedTargets())
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	s.mu.RLock()
+	sessionURL := s.appCfg.JMAPSessionURL
+	ownerAccountID := s.appCfg.JMAPAccountID
+	s.mu.RUnlock()
+
+	if !s.sorter.MailboxesSynced() {
+		_ = s.sorter.RefreshMailboxes(r.Context())
+	}
+	servicePrincipalID := s.sorter.Status().ServicePrincipalID
+
+	res, err := jmap.CreateAndShareArchivePath(
+		r.Context(),
+		sessionURL,
+		req.OwnerAPIKey,
+		ownerAccountID,
+		servicePrincipalID,
+		normRule.Target,
+		req.ShareePrincipalID,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	if err := s.sorter.RefreshMailboxes(r.Context()); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "目录已创建并共享，但刷新服务账号目录列表失败: " + err.Error()})
+		return
+	}
+
+	st := s.sorter.Status()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"result":            res,
+		"writableFolders":   st.WritableFolders,
+		"folderDetails":     st.FolderDetails,
+		"archiveFolders":    st.ArchiveFolders,
 	})
 }
 

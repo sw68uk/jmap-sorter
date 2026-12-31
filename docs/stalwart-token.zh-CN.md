@@ -40,15 +40,14 @@ Stalwart 原生支持 **JMAP Mail Sharing（`urn:ietf:params:jmap:mail:share`）
         "jmapEmailQuery": true,
         "jmapEmailQueryChanges": true,
         "jmapEmailGet": true,
-        "jmapEmailUpdate": true,
-        "jmapMailboxCreate": true
+        "jmapEmailUpdate": true
       }
     }
   }
   ```
 
   - **`authenticate` 必须保留**，否则账号无法登录任何协议（包括 JMAP）。
-  - **`jmapMailboxCreate` 为可选项**：若你提前手工建好全部 `Archive/<子文件夹>`（或只跑 `DRY_RUN=true`），可移除此项。
+  - **推荐省略 `jmapMailboxCreate`**：改用 Web 页面「新建并共享 Archive 子目录」面板创建子目录（防止服务账号在共享 `Archive` 下建出自己看不见的幽灵子目录）。
   - 若永久只跑 `DRY_RUN=true`，也可以同时移除 `jmapEmailUpdate`。
   - 如果你的 Stalwart 版本在 `Replace` 列表里单独拆出了 Session / EventSource 权限，再按需补勾对应项。
   - 其余所有权限（`imapAuthenticate`、`pop3*`、`emailSend`、`smtp*`、`sieve*`、`dav*`、`jmapEmailCreate`、`jmapEmailDestroy`、`jmapEmailSubmission*`、`jmapMailboxUpdate`、`jmapMailboxDestroy`、`jmapBlob*`、`jmapIdentity*`、`jmapSieveScript*`、`impersonate`、`sys*`）在**账号层面即全部禁用**。
@@ -67,14 +66,17 @@ Stalwart 原生支持 **JMAP Mail Sharing（`urn:ietf:params:jmap:mail:share`）
 | `mayReadItems` | `l` + `r` | **需要** | 看到 `Archive` 并读取邮件元数据（`from`、`mailboxIds`） |
 | `mayAddItems` | `i` | **需要** | 把命中的邮件移入目标 `Archive/<子文件夹>` |
 | `mayRemoveItems` | `t` / `e` | **需要** | 把命中的邮件移出源目录（完成 MOVE） |
-| `mayCreateChild` | `k` | 可选 | 允许在 `Archive` 下自动创建子文件夹（*如手工提前建好可不给*） |
+| `mayCreateChild` | `k` | 不推荐 / 无需 | 改用 Web 页面「新建并共享 Archive 子目录」面板即可，无需授予此项 |
 | `maySetSeen` | `s` | **不给** | 禁止修改已读/未读状态 |
 | `maySetKeywords` | `w` | **不给** | 禁止修改星标/标签 |
 | `mayDelete` / `mayRename` | `x` | **不给** | 禁止删除或重命名 `Archive` 目录本身 |
 | `mayAdmin` | `a` | **不给** | 禁止修改 ACL 权限 |
 | `maySubmit` | — | **不给** | 禁止代表你发信 |
 
-> **子目录继承与说明**：请在你的 Stalwart 版本里确认 `Archive` 下已有子文件夹是否自动继承共享 ACL；若未自动继承，只需补共享你要操作的 `Archive/<子文件夹>`。另外注意，部分实现里 `mayRemoveItems` 允许从**已共享的 `Archive`** 中移除/删除邮件（但绝对碰不到未共享的 `INBOX`）。
+> **Stalwart 共享子目录重要特性**：如果由低权限服务账号自己在共享的 `Archive` 下通过 `Mailbox/set` 新建子文件夹，Stalwart **不会**自动把父目录 `Archive` 的 `shareWith` 继承给新建目录，结果会报 `You are not allowed to add messages to mailbox ...`。因此推荐做法是：
+> 1. **不要**给 `jmap-sorter@example.com` 授予 `jmapMailboxCreate`（`mayCreateChild`）。
+> 2. 直接在 `jmap-sorter` Web 页面底部的 **「新建并共享 Archive 子目录」** 面板里，填入新路径（如 `Bank/HSBC`）和**原主账号的临时 API Key**：该密钥**只保存在浏览器当前页内存中**（不落盘、不进服务端存储，刷新或关闭页面即消失），同一页面连续建多个目录不用重复输入，后端会自动创建多级子目录并精确补上 `mayReadItems + mayAddItems + mayRemoveItems` 共享权限。
+> 3. Web 规则编辑页只允许从**已有且具备 `mayAddItems` 写入权**的目录列表里选择目标目录。
 
 ### 第 3 步：在 `jmap-sorter@example.com` 上创建 API Key
 **不要**在主账号 `alice@example.com` 上建 Key，而是建在 **`jmap-sorter@example.com`** 上：

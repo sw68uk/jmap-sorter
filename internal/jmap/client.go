@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	CapCore = "urn:ietf:params:jmap:core"
-	CapMail = "urn:ietf:params:jmap:mail"
+	CapCore       = "urn:ietf:params:jmap:core"
+	CapMail       = "urn:ietf:params:jmap:mail"
+	CapMailShare  = "urn:ietf:params:jmap:mail:share"
+	CapPrincipals = "urn:ietf:params:jmap:principals"
 
 	maxResponseBytes = 32 << 20 // 32 MiB defensive cap
 )
@@ -48,12 +50,13 @@ type SessionAccount struct {
 }
 
 type Session struct {
-	APIURL          string
-	EventSourceURL  string
-	AccountID       string
-	Accounts        []SessionAccount
-	MaxObjectsInGet int
-	MaxObjectsInSet int
+	APIURL             string
+	EventSourceURL     string
+	AccountID          string
+	PrimaryMailAccount string
+	Accounts           []SessionAccount
+	MaxObjectsInGet    int
+	MaxObjectsInSet    int
 }
 
 // ServerMaxBatch returns the minimum positive limit between maxObjectsInGet and maxObjectsInSet, or 0 if unspecified.
@@ -82,15 +85,17 @@ type MailboxRights struct {
 	MaySetKeywords bool `json:"maySetKeywords"`
 	MayDelete      bool `json:"mayDelete"`
 	MayRename      bool `json:"mayRename"`
+	MayShare       bool `json:"mayShare"`
 	MayAdmin       bool `json:"mayAdmin"`
 }
 
 type Mailbox struct {
-	ID       string         `json:"id"`
-	Name     string         `json:"name"`
-	ParentID string         `json:"parentId"`
-	Role     string         `json:"role"`
-	MyRights *MailboxRights `json:"myRights,omitempty"`
+	ID        string                    `json:"id"`
+	Name      string                    `json:"name"`
+	ParentID  string                    `json:"parentId"`
+	Role      string                    `json:"role"`
+	MyRights  *MailboxRights            `json:"myRights,omitempty"`
+	ShareWith map[string]*MailboxRights `json:"shareWith,omitempty"`
 }
 
 type EmailAddress struct {
@@ -283,12 +288,13 @@ func (c *Client) Discover(ctx context.Context) (Session, error) {
 
 	coreCap := raw.Capabilities[CapCore]
 	sess := Session{
-		APIURL:          raw.APIURL,
-		EventSourceURL:  raw.EventSourceURL,
-		AccountID:       acct,
-		Accounts:        accounts,
-		MaxObjectsInGet: coreCap.MaxObjectsInGet,
-		MaxObjectsInSet: coreCap.MaxObjectsInSet,
+		APIURL:             raw.APIURL,
+		EventSourceURL:     raw.EventSourceURL,
+		AccountID:          acct,
+		PrimaryMailAccount: raw.PrimaryAccounts[CapMail],
+		Accounts:           accounts,
+		MaxObjectsInGet:    coreCap.MaxObjectsInGet,
+		MaxObjectsInSet:    coreCap.MaxObjectsInSet,
 	}
 
 	c.mu.Lock()
@@ -316,13 +322,17 @@ type jmapResponse struct {
 }
 
 func (c *Client) call(ctx context.Context, calls [][]any) ([]parsedMethodResp, error) {
+	return c.callWithUsing(ctx, []string{CapCore, CapMail}, calls)
+}
+
+func (c *Client) callWithUsing(ctx context.Context, using []string, calls [][]any) ([]parsedMethodResp, error) {
 	sess, err := c.ensureSession(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	payload, err := json.Marshal(jmapRequest{
-		Using:       []string{CapCore, CapMail},
+		Using:       using,
 		MethodCalls: calls,
 	})
 	if err != nil {

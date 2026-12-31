@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -54,36 +56,50 @@ type Progress struct {
 	CurrentFolder  string `json:"currentFolder,omitempty"`
 }
 
+type ArchiveFolderInfo struct {
+	ID        string `json:"id"`
+	Path      string `json:"path"`
+	IsRoot    bool   `json:"isRoot"`
+	Writable  bool   `json:"writable"`
+	MayRead   bool   `json:"mayRead"`
+	MayCreate bool   `json:"mayCreate"`
+}
+
 type Status struct {
-	Configured            bool      `json:"configured"`
-	MonitoringEnabled     bool      `json:"monitoringEnabled"`
-	EnabledRuleCount      int       `json:"enabledRuleCount"`
-	Connected             bool      `json:"connected"`
-	EventSourceStatus     string    `json:"eventSourceStatus"`
-	ArchiveID             string    `json:"archiveId"`
-	ArchiveName           string    `json:"archiveName"`
-	ArchiveFolders        []string  `json:"archiveFolders"`
-	Running               bool      `json:"running"`
-	RunMode               string    `json:"runMode"`
-	RunDryRun             bool      `json:"runDryRun"`
-	RunSourcePath         string    `json:"runSourcePath,omitempty"`
-	GlobalDryRun          bool      `json:"globalDryRun"`
-	NeedsFullScan         bool      `json:"needsFullScan"`
-	RulesRevision         int64     `json:"rulesRevision"`
-	AllowedTargets        []string  `json:"allowedTargets"`
-	ConfiguredBatchSize   int       `json:"configuredBatchSize"`
-	BatchSizeConfigured   bool      `json:"batchSizeConfigured"`
-	ServerMaxObjectsInGet int       `json:"serverMaxObjectsInGet"`
-	ServerMaxObjectsInSet int       `json:"serverMaxObjectsInSet"`
-	ServerMaxBatch        int       `json:"serverMaxBatch"`
-	EffectiveBatchSize    int       `json:"effectiveBatchSize"`
-	ShowBatchSizeHint     bool      `json:"showBatchSizeHint"`
-	Progress              Progress  `json:"progress"`
-	LastScanAt            time.Time `json:"lastScanAt"`
-	LastScanDurationMs    int64     `json:"lastScanDurationMs"`
-	NextScanAt            time.Time `json:"nextScanAt"`
-	LastError             string    `json:"lastError"`
-	LastResult            string    `json:"lastResult"`
+	Configured              bool                `json:"configured"`
+	MonitoringEnabled       bool                `json:"monitoringEnabled"`
+	EnabledRuleCount        int                 `json:"enabledRuleCount"`
+	Connected               bool                `json:"connected"`
+	EventSourceStatus       string              `json:"eventSourceStatus"`
+	ArchiveID               string              `json:"archiveId"`
+	ArchiveName             string              `json:"archiveName"`
+	ArchiveFolders          []string            `json:"archiveFolders"`
+	WritableFolders         []string            `json:"writableFolders"`
+	FolderDetails           []ArchiveFolderInfo `json:"folderDetails"`
+	MailboxesSynced         bool                `json:"mailboxesSynced"`
+	ArchiveSharedRestricted bool                `json:"archiveSharedRestricted"`
+	ServicePrincipalID      string              `json:"servicePrincipalId,omitempty"`
+	Running                 bool                `json:"running"`
+	RunMode                 string              `json:"runMode"`
+	RunDryRun               bool                `json:"runDryRun"`
+	RunSourcePath           string              `json:"runSourcePath,omitempty"`
+	GlobalDryRun            bool                `json:"globalDryRun"`
+	NeedsFullScan           bool                `json:"needsFullScan"`
+	RulesRevision           int64               `json:"rulesRevision"`
+	AllowedTargets          []string            `json:"allowedTargets"`
+	ConfiguredBatchSize     int                 `json:"configuredBatchSize"`
+	BatchSizeConfigured     bool                `json:"batchSizeConfigured"`
+	ServerMaxObjectsInGet   int                 `json:"serverMaxObjectsInGet"`
+	ServerMaxObjectsInSet   int                 `json:"serverMaxObjectsInSet"`
+	ServerMaxBatch          int                 `json:"serverMaxBatch"`
+	EffectiveBatchSize      int                 `json:"effectiveBatchSize"`
+	ShowBatchSizeHint       bool                `json:"showBatchSizeHint"`
+	Progress                Progress            `json:"progress"`
+	LastScanAt              time.Time           `json:"lastScanAt"`
+	LastScanDurationMs      int64               `json:"lastScanDurationMs"`
+	NextScanAt              time.Time           `json:"nextScanAt"`
+	LastError               string              `json:"lastError"`
+	LastResult              string              `json:"lastResult"`
 }
 
 type triggerReq struct {
@@ -110,11 +126,16 @@ type Sorter struct {
 	scanCancel        context.CancelFunc
 	pending           *triggerReq
 	progress          Progress
-	connected         bool
-	eventSourceStatus string
-	archiveID         string
-	archiveName       string
-	archiveFolders    []string
+	connected               bool
+	eventSourceStatus       string
+	archiveID               string
+	archiveName             string
+	archiveFolders          []string
+	writableFolders         []string
+	folderDetails           []ArchiveFolderInfo
+	mailboxesSynced         bool
+	archiveSharedRestricted bool
+	servicePrincipalID      string
 	nextScanAt        time.Time
 	lastError         string
 	lastResult        string
@@ -165,6 +186,11 @@ func (s *Sorter) Reconfigure(cfg config.Config, client JMAPClient) {
 	s.archiveID = ""
 	s.archiveName = ""
 	s.archiveFolders = nil
+	s.writableFolders = nil
+	s.folderDetails = nil
+	s.mailboxesSynced = false
+	s.archiveSharedRestricted = false
+	s.servicePrincipalID = ""
 	s.serverMaxGet = 0
 	s.serverMaxSet = 0
 	s.serverMaxBatch = 0
@@ -383,16 +409,25 @@ func (s *Sorter) Status() Status {
 	copy(allowed, s.cfg.AllowedTargets)
 	folders := make([]string, len(s.archiveFolders))
 	copy(folders, s.archiveFolders)
+	writable := make([]string, len(s.writableFolders))
+	copy(writable, s.writableFolders)
+	details := make([]ArchiveFolderInfo, len(s.folderDetails))
+	copy(details, s.folderDetails)
 
 	return Status{
-		Configured:            s.client != nil,
-		MonitoringEnabled:     s.monitoringEnabled,
-		EnabledRuleCount:      enabledCount,
-		Connected:             s.connected,
-		EventSourceStatus:     s.eventSourceStatus,
-		ArchiveID:             s.archiveID,
-		ArchiveName:           s.archiveName,
-		ArchiveFolders:        folders,
+		Configured:              s.client != nil,
+		MonitoringEnabled:       s.monitoringEnabled,
+		EnabledRuleCount:        enabledCount,
+		Connected:               s.connected,
+		EventSourceStatus:       s.eventSourceStatus,
+		ArchiveID:               s.archiveID,
+		ArchiveName:             s.archiveName,
+		ArchiveFolders:          folders,
+		WritableFolders:         writable,
+		FolderDetails:           details,
+		MailboxesSynced:         s.mailboxesSynced,
+		ArchiveSharedRestricted: s.archiveSharedRestricted,
+		ServicePrincipalID:      s.servicePrincipalID,
 		Running:               s.running,
 		RunMode:               s.runMode,
 		RunDryRun:             s.runDryRun,
@@ -705,51 +740,102 @@ func normalizeMode(mode string) string {
 	}
 }
 
-func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sourcePath string) error {
-	start := time.Now()
+func (s *Sorter) MailboxesSynced() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mailboxesSynced
+}
+
+func (s *Sorter) WritableFolders() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, len(s.writableFolders))
+	copy(out, s.writableFolders)
+	return out
+}
+
+func (s *Sorter) SetKnownMailboxesForTest(writable []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mailboxesSynced = true
+	s.writableFolders = append([]string(nil), writable...)
+}
+
+// RefreshMailboxes discovers the active JMAP session and updates cached Archive subtree permissions.
+func (s *Sorter) RefreshMailboxes(ctx context.Context) error {
+	_, _, _, _, err := s.syncSessionAndMailboxes(ctx)
+	return err
+}
+
+func (s *Sorter) syncSessionAndMailboxes(ctx context.Context) (JMAPClient, jmap.Mailbox, []jmap.Mailbox, []archiveFolder, error) {
 	s.mu.Lock()
 	client := s.client
 	allowedTargets := append([]string(nil), s.cfg.AllowedTargets...)
 	s.mu.Unlock()
 	if client == nil {
-		return ErrNotConfigured
+		return nil, jmap.Mailbox{}, nil, nil, ErrNotConfigured
 	}
+
 	sess, err := client.Discover(ctx)
 	if err != nil {
-		s.recordError(err, dryRun)
-		return err
+		return nil, jmap.Mailbox{}, nil, nil, err
 	}
-
-	s.mu.Lock()
-	s.connected = true
-	s.updateBatchLimitsLocked(sess)
-	batchSize := s.effectiveBatch
-	s.mu.Unlock()
-
 	mailboxes, _, err := client.GetMailboxes(ctx)
 	if err != nil {
-		s.recordError(err, dryRun)
-		return err
+		return nil, jmap.Mailbox{}, nil, nil, err
 	}
 	archive, err := jmap.FindArchive(mailboxes)
 	if err != nil {
-		s.recordError(err, dryRun)
-		return err
+		return nil, jmap.Mailbox{}, nil, nil, err
 	}
 
-	subtree := collectArchiveSubtree(archive.ID, mailboxes)
+	subtree, details, writable := buildArchiveSubtreeInfo(archive, mailboxes, allowedTargets)
 	folderPaths := make([]string, len(subtree))
 	for i, f := range subtree {
 		folderPaths[i] = f.path
 	}
 
+	servicePrincipal := sess.PrimaryMailAccount
+	if servicePrincipal == "" {
+		for _, a := range sess.Accounts {
+			if a.IsPersonal {
+				servicePrincipal = a.ID
+				break
+			}
+		}
+	}
+
 	s.mu.Lock()
+	s.connected = true
+	s.updateBatchLimitsLocked(sess)
 	s.archiveID = archive.ID
 	s.archiveName = archive.Name
 	s.archiveFolders = folderPaths
+	s.writableFolders = writable
+	s.folderDetails = details
+	s.mailboxesSynced = true
+	s.archiveSharedRestricted = archive.MyRights != nil && !archive.MyRights.MayShare
+	s.servicePrincipalID = servicePrincipal
 	s.mu.Unlock()
 
-	folders := newFolderResolver(client, archive.ID, mailboxes, allowedTargets)
+	return client, archive, mailboxes, subtree, nil
+}
+
+func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sourcePath string) error {
+	start := time.Now()
+	client, archive, mailboxes, subtree, err := s.syncSessionAndMailboxes(ctx)
+	if err != nil {
+		s.recordError(err, dryRun)
+		return err
+	}
+
+	s.mu.Lock()
+	batchSize := s.effectiveBatch
+	allowedTargets := append([]string(nil), s.cfg.AllowedTargets...)
+	sharedRestricted := s.archiveSharedRestricted
+	s.mu.Unlock()
+
+	folders := newFolderResolver(client, archive.ID, mailboxes, allowedTargets, sharedRestricted)
 
 	startRulesRev, ruleList := s.store.GetRules()
 	matcher := rules.NewMatcher(ruleList)
@@ -1299,8 +1385,8 @@ type archiveFolder struct {
 	path string
 }
 
-// collectArchiveSubtree returns Archive root plus all descendant mailboxes under it (never outside Archive).
-func collectArchiveSubtree(archiveID string, mailboxes []jmap.Mailbox) []archiveFolder {
+// buildArchiveSubtreeInfo returns Archive root plus all descendant mailboxes and computes writable target folders.
+func buildArchiveSubtreeInfo(archive jmap.Mailbox, mailboxes []jmap.Mailbox, allowedTargets []string) ([]archiveFolder, []ArchiveFolderInfo, []string) {
 	children := make(map[string][]jmap.Mailbox)
 	for _, mb := range mailboxes {
 		if mb.ParentID != "" {
@@ -1309,23 +1395,59 @@ func collectArchiveSubtree(archiveID string, mailboxes []jmap.Mailbox) []archive
 	}
 
 	var out []archiveFolder
-	visited := map[string]struct{}{archiveID: {}}
+	var details []ArchiveFolderInfo
+	var writable []string
+	visited := map[string]struct{}{archive.ID: {}}
+
+	rootMayRead := archive.MyRights == nil || archive.MyRights.MayReadItems
+	rootMayAdd := archive.MyRights == nil || archive.MyRights.MayAddItems
+	rootMayCreate := archive.MyRights == nil || archive.MyRights.MayCreateChild
+
+	out = append(out, archiveFolder{id: archive.ID, path: "Archive"})
+	details = append(details, ArchiveFolderInfo{
+		ID:        archive.ID,
+		Path:      "Archive",
+		IsRoot:    true,
+		Writable:  rootMayAdd,
+		MayRead:   rootMayRead,
+		MayCreate: rootMayCreate,
+	})
+
 	var walk func(parentID, parentPath string)
 	walk = func(parentID, parentPath string) {
-		for _, child := range children[parentID] {
+		kids := append([]jmap.Mailbox(nil), children[parentID]...)
+		sort.Slice(kids, func(i, j int) bool { return kids[i].Name < kids[j].Name })
+		for _, child := range kids {
 			if _, seen := visited[child.ID]; seen {
 				continue
 			}
 			visited[child.ID] = struct{}{}
 			p := parentPath + "/" + child.Name
+			mayRead := child.MyRights == nil || child.MyRights.MayReadItems
+			mayAdd := child.MyRights == nil || child.MyRights.MayAddItems
+			mayCreate := child.MyRights == nil || child.MyRights.MayCreateChild
+			rel := strings.TrimPrefix(p, rules.ArchivePrefix)
+			allowed := len(allowedTargets) == 0 || slices.Contains(allowedTargets, rel)
+			isWritable := mayAdd && allowed
+
 			out = append(out, archiveFolder{id: child.ID, path: p})
+			details = append(details, ArchiveFolderInfo{
+				ID:        child.ID,
+				Path:      p,
+				IsRoot:    false,
+				Writable:  isWritable,
+				MayRead:   mayRead,
+				MayCreate: mayCreate,
+			})
+			if isWritable {
+				writable = append(writable, p)
+			}
 			walk(child.ID, p)
 		}
 	}
 
-	out = append(out, archiveFolder{id: archiveID, path: "Archive"})
-	walk(archiveID, "Archive")
-	return out
+	walk(archive.ID, "Archive")
+	return out, details, writable
 }
 
 func filterSubtreeScope(subtree []archiveFolder, sourcePath string) ([]archiveFolder, bool, error) {
@@ -1350,24 +1472,26 @@ func filterSubtreeScope(subtree []archiveFolder, sourcePath string) ([]archiveFo
 }
 
 type folderResolver struct {
-	client         JMAPClient
-	archiveID      string
-	allowedTargets []string
-	byKey          map[string]string // parentID + "\x00" + name -> mailboxID
-	virtualCreated map[string]struct{}
+	client           JMAPClient
+	archiveID        string
+	allowedTargets   []string
+	sharedRestricted bool
+	byKey            map[string]jmap.Mailbox // parentID + "\x00" + name -> mailbox
+	virtualCreated   map[string]struct{}
 }
 
-func newFolderResolver(client JMAPClient, archiveID string, mailboxes []jmap.Mailbox, allowedTargets []string) *folderResolver {
-	byKey := make(map[string]string, len(mailboxes))
+func newFolderResolver(client JMAPClient, archiveID string, mailboxes []jmap.Mailbox, allowedTargets []string, sharedRestricted bool) *folderResolver {
+	byKey := make(map[string]jmap.Mailbox, len(mailboxes))
 	for _, mb := range mailboxes {
-		byKey[folderKey(mb.ParentID, mb.Name)] = mb.ID
+		byKey[folderKey(mb.ParentID, mb.Name)] = mb
 	}
 	return &folderResolver{
-		client:         client,
-		archiveID:      archiveID,
-		allowedTargets: allowedTargets,
-		byKey:          byKey,
-		virtualCreated: make(map[string]struct{}),
+		client:           client,
+		archiveID:        archiveID,
+		allowedTargets:   allowedTargets,
+		sharedRestricted: sharedRestricted,
+		byKey:            byKey,
+		virtualCreated:   make(map[string]struct{}),
 	}
 }
 
@@ -1380,11 +1504,11 @@ func (f *folderResolver) lookupExisting(target string) (string, bool) {
 	curParent := f.archiveID
 	for _, seg := range segs {
 		key := folderKey(curParent, seg)
-		nextID, ok := f.byKey[key]
+		mb, ok := f.byKey[key]
 		if !ok {
 			return "", false
 		}
-		curParent = nextID
+		curParent = mb.ID
 	}
 	return curParent, true
 }
@@ -1399,16 +1523,23 @@ func (f *folderResolver) resolveOrCreate(ctx context.Context, target string, dry
 	created := 0
 	var events []string
 
-	for _, seg := range segs {
+	for i, seg := range segs {
 		curPath += "/" + seg
+		isLeaf := i == len(segs)-1
 		key := folderKey(curParent, seg)
-		if existingID, ok := f.byKey[key]; ok {
-			curParent = existingID
+		if existing, ok := f.byKey[key]; ok {
+			if isLeaf && existing.MyRights != nil && !existing.MyRights.MayAddItems {
+				return "", created, events, fmt.Errorf("目标文件夹 %s (ID: %s) 缺少 mayAddItems 写入权限，请先补全共享权限", curPath, existing.ID)
+			}
+			curParent = existing.ID
 			continue
+		}
+		if f.sharedRestricted {
+			return "", created, events, fmt.Errorf("目标文件夹 %s 尚未创建或未共享写入权限，请在页面「新建并共享目录」中创建", curPath)
 		}
 		if dryRun {
 			virtID := "__virtual__:" + curPath
-			f.byKey[key] = virtID
+			f.byKey[key] = jmap.Mailbox{ID: virtID, Name: seg, ParentID: curParent}
 			curParent = virtID
 			if _, seen := f.virtualCreated[curPath]; !seen {
 				f.virtualCreated[curPath] = struct{}{}
@@ -1421,7 +1552,7 @@ func (f *folderResolver) resolveOrCreate(ctx context.Context, target string, dry
 		if err != nil {
 			return "", created, events, fmt.Errorf("create mailbox %q: %w", curPath, err)
 		}
-		f.byKey[key] = mb.ID
+		f.byKey[key] = mb
 		curParent = mb.ID
 		created++
 		events = append(events, curPath)

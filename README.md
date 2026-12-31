@@ -31,6 +31,7 @@ A minimal, zero-dependency Go utility that connects to Stalwart over **JMAP** an
 - **Embedded Web UI**:
   - **4-step Web Onboarding Wizard** (`/onboarding`) and **System Settings** (`/settings`): configure admin username/password, auto-discover JMAP session from your Stalwart base URL, run non-destructive API Key permission verification, and pick which account's `Archive` to manage (with an `INBOX` visibility check to verify ACL isolation).
   - **Monitor Start/Stop & Safety Locks**: explicit Start/Stop button for SSE + polling, empty-rules protection (disallows starting monitoring or scanning when no enabled rules exist), and rule-edit locking while monitoring is running.
+  - **Writable-folder dropdown & in-UI "Create & Share Subfolder"**: Rule targets are selected strictly from verified writable folders (`mayAddItems == true`). Under a shared `Archive` setup, you can create & share new multi-level subfolders directly in the Web UI using a temporary primary-account API key **held strictly in browser page memory** (never persisted, cleared on page refresh).
   - Responsive light/dark interface with zero external CDNs, browser local timezone timestamps, live scan progress, rule CRUD/toggle/reorder, manual triggers, and metadata-only classification history.
 
 ## Quick Start (Docker Compose)

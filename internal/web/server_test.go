@@ -142,7 +142,20 @@ func TestWebAuthCSRFAndCSP(t *testing.T) {
 		t.Fatalf("expected 400 for disallowed target, got %d", rec.Code)
 	}
 
-	// Same-origin valid target accepted (200) while monitoring is stopped.
+	// When mailboxes are synced, saving a rule targeting an unshared/non-writable folder MUST be rejected (400).
+	sr.SetKnownMailboxesForTest([]string{"Archive/GitHub"})
+	unwritablePayload := `{"rules":[{"name":"Unshared","enabled":true,"matchMode":"domain_and_subdomains","pattern":"bank.example","target":"Archive/Bank"}]}`
+	req = httptest.NewRequest(http.MethodPut, "http://example.local/api/rules", strings.NewReader(unwritablePayload))
+	req.Host = "example.local"
+	req.Header.Set("Origin", "http://example.local")
+	req.AddCookie(sc)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-writable target folder, got %d", rec.Code)
+	}
+
+	// Same-origin valid writable target accepted (200) while monitoring is stopped.
 	req = httptest.NewRequest(http.MethodPut, "http://example.local/api/rules", strings.NewReader(rulesPayload))
 	req.Host = "example.local"
 	req.Header.Set("Origin", "http://example.local")

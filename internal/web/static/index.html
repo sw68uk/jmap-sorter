@@ -126,15 +126,40 @@
             <input id="rule-pattern" type="text" placeholder="例如：github.com" required>
           </div>
           <div>
-            <label for="rule-target">目标文件夹（自动归入 Archive/）</label>
-            <div class="prefix-input">
-              <span class="prefix-addon">Archive/</span>
-              <input id="rule-target" type="text" placeholder="例如：GitHub 或 Finance/Bills" required>
+            <label for="rule-target">目标文件夹（仅可选有写入权的目录）</label>
+            <div class="inline-row">
+              <select id="rule-target" required>
+                <option value="">加载中...</option>
+              </select>
+              <button id="btn-refresh-folders" type="button">刷新目录</button>
             </div>
           </div>
           <div class="checkbox-row">
             <input id="rule-enabled" type="checkbox" checked>
             <label for="rule-enabled" style="margin:0;color:var(--text);">启用此规则</label>
+          </div>
+        </div>
+        <div id="new-folder-box" class="banner banner-info hidden" style="margin-top:10px;margin-bottom:0;">
+          <div class="form-grid">
+            <div>
+              <label for="new-folder-path">新建子目录路径（支持多级）</label>
+              <div class="prefix-input">
+                <span class="prefix-addon">Archive/</span>
+                <input id="new-folder-path" type="text" placeholder="例如：Bank/HSBC 或 GitHub">
+              </div>
+            </div>
+            <div id="owner-key-wrap">
+              <label for="owner-api-key">原账号临时 API Key（仅存当前页内存，刷新即清）</label>
+              <input id="owner-api-key" type="password" placeholder="API_...（当前页只需输入一次）" autocomplete="off">
+            </div>
+            <div>
+              <label for="sharee-principal">服务账号 Principal ID（通常留空自动识别）</label>
+              <input id="sharee-principal" type="text" placeholder="留空自动从 Archive.shareWith 识别">
+            </div>
+          </div>
+          <div id="owner-key-saved-row" class="hint hidden" style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="badge badge-ok">已暂存原账号临时密钥（刷新或关闭页面即销毁）</span>
+            <button id="btn-clear-owner-key" type="button" class="btn-sm">清除/更换密钥</button>
           </div>
         </div>
         <div id="match-preview" class="hint"></div>

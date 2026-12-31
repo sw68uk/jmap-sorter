@@ -613,3 +613,65 @@ func TestEmptyRulesBlockScanAndMonitor(t *testing.T) {
 		t.Fatalf("expected ErrNoEnabledRules with only disabled rules, got %v", err)
 	}
 }
+
+func TestSharedArchiveRightsAndGhostFolderGuard(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 50)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	_, _, err = st.SaveRules([]rules.Rule{
+		{ID: "r1", Enabled: true, MatchMode: rules.MatchDomain, Pattern: "readonly.example", Target: "Archive/ReadOnly"},
+		{ID: "r2", Enabled: true, MatchMode: rules.MatchDomain, Pattern: "missing.example", Target: "Archive/Missing"},
+	})
+	if err != nil {
+		t.Fatalf("SaveRules: %v", err)
+	}
+
+	fake := newFakeJMAP()
+	// Shared restricted Archive (mayShare: false) with one writable subfolder and one read-only subfolder.
+	fake.mailboxes = []jmap.Mailbox{
+		{
+			ID:       "archive",
+			Name:     "Archive",
+			Role:     "archive",
+			MyRights: &jmap.MailboxRights{MayReadItems: true, MayAddItems: true, MayRemoveItems: true, MayCreateChild: true, MayShare: false},
+		},
+		{
+			ID:       "mb-rw",
+			Name:     "Writable",
+			ParentID: "archive",
+			MyRights: &jmap.MailboxRights{MayReadItems: true, MayAddItems: true, MayRemoveItems: true},
+		},
+		{
+			ID:       "mb-ro",
+			Name:     "ReadOnly",
+			ParentID: "archive",
+			MyRights: &jmap.MailboxRights{MayReadItems: true, MayAddItems: false, MayRemoveItems: false},
+		},
+	}
+	fake.addEmail("e-ro", "a@readonly.example", 1, "archive")
+	fake.addEmail("e-miss", "b@missing.example", 2, "archive")
+
+	sr := New(config.Config{BatchSize: 10, HistoryLimit: 50}, fake, st, nil)
+	if err := sr.RefreshMailboxes(context.Background()); err != nil {
+		t.Fatalf("RefreshMailboxes: %v", err)
+	}
+	status := sr.Status()
+	if !status.ArchiveSharedRestricted {
+		t.Fatalf("expected ArchiveSharedRestricted=true")
+	}
+	if !slices.Equal(status.WritableFolders, []string{"Archive/Writable"}) {
+		t.Fatalf("expected only [Archive/Writable] writable, got %v", status.WritableFolders)
+	}
+
+	// Dry-run must catch missing mayAddItems and refuse creating unshared ghost folders.
+	if err := sr.RunOnce(context.Background(), ModeFull, true); err != nil {
+		t.Fatalf("RunOnce dry-run: %v", err)
+	}
+	if fake.mailboxSets != 0 {
+		t.Fatalf("must NOT create ghost mailbox when Archive is shared-restricted, got mailboxSets=%d", fake.mailboxSets)
+	}
+	if sr.Status().Progress.Failed != 2 {
+		t.Fatalf("expected 2 failed diagnostics for read-only and missing unshared folders, got %+v", sr.Status().Progress)
+	}
+}
