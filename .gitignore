@@ -1,0 +1,31 @@
+# Secrets & local runtime config
+.env
+.env.*
+!.env.example
+
+# Keys & sensitive runtime state
+*.pem
+*.key
+auth.json
+rules.json
+state.json
+history.json
+data/
+
+# Internal planning & agent rules (excluded from published repository)
+AGENTS.md
+docs/implementation/
+
+# Go build & test artifacts
+jmap-sorter
+bin/
+dist/
+coverage.out
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/

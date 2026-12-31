@@ -1,0 +1,90 @@
+name: Docker Build & Push
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write
+  actions: read
+  security-events: read
+
+concurrency:
+  group: docker-build-${{ startsWith(github.ref, 'refs/tags/v') && github.ref || 'main' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event.workflow_run.conclusion == 'success'
+    steps:
+      - name: Wait for CodeQL analysis on main
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          echo "Checking CodeQL status for commit ${TARGET_SHA}..."
+          for i in $(seq 1 30); do
+            STATE=$(gh api "repos/${REPO}/actions/runs?head_sha=${TARGET_SHA}&per_page=20" \
+              --jq '[.workflow_runs[] | select(.path == "dynamic/github-code-scanning/codeql")] | sort_by(.created_at) | last | if . == null then "missing" elif .status != "completed" then "pending" else .conclusion end')
+            echo "Attempt ${i}/30: CodeQL=${STATE}"
+            case "$STATE" in
+              success)
+                echo "CodeQL analysis completed successfully."
+                HIGH_ALERTS=$(gh api --paginate "repos/${REPO}/code-scanning/alerts?state=open&ref=refs/heads/main" \
+                  --jq '.[] | select((.rule.security_severity_level // "") == "high" or (.rule.security_severity_level // "") == "critical") | "#\(.number) [\(.rule.security_severity_level)] \(.rule.id)"')
+                if [ -n "$HIGH_ALERTS" ]; then
+                  echo "Blocking Docker build due to open high/critical CodeQL alerts on main:"
+                  echo "$HIGH_ALERTS"
+                  exit 1
+                fi
+                echo "No open high/critical CodeQL alerts on main."
+                exit 0
+                ;;
+              pending|missing)
+                sleep 10
+                ;;
+              *)
+                echo "CodeQL finished with non-success conclusion: ${STATE}"
+                exit 1
+                ;;
+            esac
+          done
+          echo "Timed out waiting for CodeQL completion."
+          exit 1
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=main,enable=${{ github.event_name == 'workflow_run' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=sha,prefix=sha-
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

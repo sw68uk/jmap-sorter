@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>jmap-sorter</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div>
+        <h1>jmap-sorter</h1>
+        <div class="topbar-sub">仅限 Archive 根目录 → Archive/&lt;多级子文件夹&gt; · 零正文读取 · 只 MOVE 不删信</div>
+      </div>
+      <div class="user-bar">
+        <span id="current-user"></span>
+        <button id="logout-btn" type="button" class="btn-sm">退出登录</button>
+      </div>
+    </header>
+
+    <div id="global-msg" class="banner banner-info hidden" role="status"></div>
+    <div id="batch-hint" class="banner banner-warn hidden"></div>
+    <div id="error-banner" class="banner banner-err hidden" role="alert"></div>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>运行状态</h2>
+        <span id="run-badge" class="badge">空闲</span>
+      </div>
+      <div class="stats-grid">
+        <div class="stat">
+          <div class="stat-label">JMAP 连接</div>
+          <div id="st-connected" class="stat-value">-</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">EventSource 实时监听</div>
+          <div id="st-eventsource" class="stat-value">-</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Archive 根目录</div>
+          <div id="st-archive" class="stat-value">-</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">批大小（生效 / 上限）</div>
+          <div id="st-batch" class="stat-value">-</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">上次扫描</div>
+          <div id="st-last-scan" class="stat-value">-</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">下次兜底扫描</div>
+          <div id="st-next-scan" class="stat-value">-</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">当前 / 上次进度</div>
+          <div id="st-progress" class="stat-value">-</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">规则版本</div>
+          <div id="st-revision" class="stat-value">-</div>
+        </div>
+      </div>
+      <div id="st-last-result" class="hint"></div>
+      <div class="actions">
+        <button id="btn-scan-auto" type="button" class="btn-primary">立即增量扫描</button>
+        <button id="btn-scan-auto-dry" type="button">Dry-run 预览</button>
+        <button id="btn-scan-full" type="button">全量重扫</button>
+        <button id="btn-scan-full-dry" type="button">全量 Dry-run 预览</button>
+      </div>
+      <div class="actions" style="align-items:center;border-top:1px solid var(--border);padding-top:12px;">
+        <label for="reorg-scope" style="margin:0;white-space:nowrap;">重整范围：</label>
+        <select id="reorg-scope" style="max-width:280px;">
+          <option value="">全部 Archive（含所有子文件夹）</option>
+        </select>
+        <button id="btn-reorg" type="button">按新规则重整已分类目录</button>
+        <button id="btn-reorg-dry" type="button">重整 Dry-run 预览</button>
+      </div>
+      <div class="hint">仅限 Archive 及其子文件夹（绝不触碰 INBOX 等外部目录）；已经在目标目录的邮件自动跳过，未命中任何规则的邮件原地保留。</div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>分类规则（按顺序 First-Match-Wins）</h2>
+        <span id="whitelist-note" class="hint"></span>
+      </div>
+
+      <form id="rule-form">
+        <input id="rule-id" type="hidden">
+        <div class="form-grid">
+          <div>
+            <label for="rule-name">规则名称（可选）</label>
+            <input id="rule-name" type="text" placeholder="例如：GitHub 通知">
+          </div>
+          <div>
+            <label for="rule-mode">匹配模式</label>
+            <select id="rule-mode">
+              <option value="domain_and_subdomains" selected>主域及子域名（推荐）</option>
+              <option value="exact">精确邮箱</option>
+              <option value="domain">仅主域名</option>
+              <option value="subdomain">仅子域名（*.）</option>
+            </select>
+          </div>
+          <div>
+            <label for="rule-pattern">发件人规则</label>
+            <input id="rule-pattern" type="text" placeholder="例如：github.com" required>
+          </div>
+          <div>
+            <label for="rule-target">目标文件夹</label>
+            <input id="rule-target" type="text" placeholder="例如：Archive/GitHub" required>
+          </div>
+          <div class="checkbox-row">
+            <input id="rule-enabled" type="checkbox" checked>
+            <label for="rule-enabled" style="margin:0;color:var(--text);">启用此规则</label>
+          </div>
+        </div>
+        <div id="match-preview" class="hint"></div>
+        <div class="actions">
+          <button id="rule-submit" type="submit" class="btn-primary">添加并保存</button>
+          <button id="rule-cancel" type="button" class="hidden">取消编辑</button>
+        </div>
+      </form>
+
+      <div class="table-wrap" style="margin-top:16px;">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>状态</th>
+              <th>名称</th>
+              <th>模式</th>
+              <th>匹配内容</th>
+              <th>目标文件夹</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="rules-tbody">
+            <tr><td colspan="7" class="empty">暂无规则</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>最近分类记录</h2>
+        <span class="hint">时间按浏览器本地时区显示 · 不记录邮件主题与正文</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>结果</th>
+              <th>规则</th>
+              <th>发件人</th>
+              <th>路径变更</th>
+            </tr>
+          </thead>
+          <tbody id="history-tbody">
+            <tr><td colspan="5" class="empty">暂无记录</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+  <script src="/app.js" defer></script>
+</body>
+</html>
