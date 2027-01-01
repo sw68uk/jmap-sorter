@@ -492,6 +492,12 @@
     els.reorgScope.value = expected.includes(prev) ? prev : expected[0];
   }
 
+  function parkRuleForm() {
+    if (els.ruleForm.parentElement !== els.rulesPanelBody) {
+      els.rulesPanelBody.insertBefore(els.ruleForm, els.rulesGroupsRoot);
+    }
+  }
+
   function openEditor(opts) {
     if (monitoringEnabled) return;
     rulesPanelOpen = true;
@@ -499,6 +505,7 @@
 
     editorCtx = opts;
     els.ruleForm.classList.remove("hidden");
+    els.ruleForm.classList.toggle("inline-editor", !(opts.mode === "new-root" && opts.fromTopBtn));
 
     const allowNegate = opts.depth >= 2;
     els.ruleNegateWrap.classList.toggle("hidden", !allowNegate);
@@ -559,13 +566,20 @@
 
     updateNewFolderBox();
     updateMatchPreview();
-    els.rulePattern.focus();
+    renderRulesTree();
+    els.rulePattern.focus({ preventScroll: true });
+    els.ruleForm.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
   function closeEditor() {
     editorCtx = null;
+    parkRuleForm();
     els.ruleForm.classList.add("hidden");
+    els.ruleForm.classList.remove("inline-editor");
     els.newFolderPath.value = "";
+    els.rulesGroupsRoot.querySelectorAll(".rule-node.editing-active").forEach((n) => {
+      n.classList.remove("editing-active");
+    });
   }
 
   function applyControlLocks() {
@@ -713,6 +727,7 @@
   // ---- Grouped Accordion Rules Rendering ----
   function renderRulesTree() {
     updateSummaryBadge();
+    parkRuleForm();
     clearChildren(els.rulesGroupsRoot);
 
     const groups = groupRules(rulesState, groupOrderState);
@@ -824,8 +839,7 @@
         addBtn.disabled = monitoringEnabled;
         addBtn.addEventListener("click", () => {
           expandedGroupKey = group.key;
-          renderRulesTree();
-          openEditor({ mode: "new-root", defaultTarget: group.key, depth: 1, hasChildren: false });
+          openEditor({ mode: "new-root", defaultTarget: group.key, depth: 1, hasChildren: false, fromTopBtn: false });
         });
         right.appendChild(addBtn);
       }
@@ -855,6 +869,9 @@
       if (isExpanded) {
         const body = document.createElement("div");
         body.className = "group-body";
+        if (editorCtx && editorCtx.mode === "new-root" && !editorCtx.fromTopBtn && editorCtx.defaultTarget === group.key) {
+          body.appendChild(els.ruleForm);
+        }
         group.rules.forEach((rule) => {
           body.appendChild(renderRuleNode(rule, 1));
         });
@@ -863,14 +880,20 @@
 
       els.rulesGroupsRoot.appendChild(card);
     });
+
+    const mountedInline = els.ruleForm.parentElement !== els.rulesPanelBody;
+    const showAtTop = Boolean(editorCtx && editorCtx.mode === "new-root" && editorCtx.fromTopBtn);
+    els.ruleForm.classList.toggle("hidden", !editorCtx || (!mountedInline && !showAtTop));
   }
 
   function renderRuleNode(rule, depth) {
     const hasChildren = Array.isArray(rule.children) && rule.children.length > 0;
-    const isNestedOpen = hasChildren && (expandedNestedId === rule.id || isAncestorOrSelfNested(rule.id, expandedNestedId));
+    const isAddingChildHere = Boolean(editorCtx && editorCtx.mode === "new-child" && editorCtx.parentId === rule.id);
+    const isEditingHere = Boolean(editorCtx && editorCtx.mode === "edit" && editorCtx.ruleId === rule.id);
+    const isNestedOpen = (hasChildren || isAddingChildHere) && (expandedNestedId === rule.id || isAncestorOrSelfNested(rule.id, expandedNestedId) || isAddingChildHere);
 
     const node = document.createElement("div");
-    node.className = "rule-node" + (rule.enabled ? "" : " disabled-node");
+    node.className = "rule-node" + (rule.enabled ? "" : " disabled-node") + (isEditingHere ? " editing-active" : "");
 
     // ① Parent match condition (TOP)
     const row = document.createElement("div");
@@ -960,7 +983,6 @@
       addChildBtn.disabled = monitoringEnabled;
       addChildBtn.addEventListener("click", () => {
         expandedNestedId = rule.id;
-        renderRulesTree();
         openEditor({ mode: "new-child", parentId: rule.id, depth: depth + 1, hasChildren: false });
       });
       actions.appendChild(addChildBtn);
@@ -993,14 +1015,22 @@
     row.append(main, actions);
     node.appendChild(row);
 
-    // When expanded: ② Indented children (MIDDLE) -> ③ Parent fallback action (BOTTOM)
-    if (hasChildren && isNestedOpen) {
+    // Inline edit form sits directly beneath the rule being edited.
+    if (isEditingHere) {
+      node.appendChild(els.ruleForm);
+    }
+
+    // When expanded (or adding the first child): ② Indented children (MIDDLE) -> ③ Parent fallback action (BOTTOM)
+    if ((hasChildren || isAddingChildHere) && isNestedOpen) {
       const childrenWrap = document.createElement("div");
       childrenWrap.className = "rule-children-wrap";
-      const sortedChildren = rule.children.slice().sort(compareRules);
+      const sortedChildren = (rule.children || []).slice().sort(compareRules);
       sortedChildren.forEach((ch) => {
         childrenWrap.appendChild(renderRuleNode(ch, depth + 1));
       });
+      if (isAddingChildHere) {
+        childrenWrap.appendChild(els.ruleForm);
+      }
       node.appendChild(childrenWrap);
 
       const footer = document.createElement("div");
@@ -1251,7 +1281,13 @@
   });
 
   els.btnNewRule.addEventListener("click", () => {
-    openEditor({ mode: "new-root", defaultTarget: expandedGroupKey && expandedGroupKey !== SKIP_GROUP_KEY ? expandedGroupKey : (writableFolders[0] || ARCHIVE_ROOT), depth: 1, hasChildren: false });
+    openEditor({
+      mode: "new-root",
+      defaultTarget: expandedGroupKey && expandedGroupKey !== SKIP_GROUP_KEY ? expandedGroupKey : (writableFolders[0] || ARCHIVE_ROOT),
+      depth: 1,
+      hasChildren: false,
+      fromTopBtn: true,
+    });
   });
 
   els.monitorToggle.addEventListener("click", toggleMonitor);

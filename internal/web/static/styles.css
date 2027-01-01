@@ -696,6 +696,15 @@ textarea {
   margin-bottom: 14px;
 }
 
+.rule-editor.inline-editor {
+  margin: 4px 6px 6px;
+  border-color: var(--primary);
+}
+
+.rule-node.editing-active {
+  border-color: var(--primary);
+}
+
 .editor-head {
   display: flex;
   flex-wrap: wrap;
