@@ -20,6 +20,7 @@ const (
 	MaxSessions        = 2
 	DefaultLimit       = 3
 	DefaultPreviewMax  = 50
+	MaxPreviewLimit    = 200
 	MinSubjectPrefix   = 4
 	MaxPreviewRunes    = rules.DefaultMaxHistorySubjectRunes
 )
@@ -269,8 +270,8 @@ func (m *Manager) Preview(sessionID string, chain []Condition, cand Condition, l
 	if limit <= 0 {
 		limit = DefaultPreviewMax
 	}
-	if limit > 200 {
-		limit = 200
+	if limit > MaxPreviewLimit {
+		limit = MaxPreviewLimit
 	}
 
 	depth := len(chain) + 1
@@ -288,9 +289,8 @@ func (m *Manager) Preview(sessionID string, chain []Condition, cand Condition, l
 		return PreviewResult{}, err
 	}
 
-	n := min(len(matched), limit)
-	items := make([]PreviewItem, 0, n)
-	for i := range n {
+	items := []PreviewItem{}
+	for i := 0; i < len(matched) && i < limit && i < MaxPreviewLimit; i++ {
 		em := matched[i]
 		items = append(items, PreviewItem{
 			From:    append([]string(nil), em.From...),

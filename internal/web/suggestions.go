@@ -128,6 +128,10 @@ func (s *Server) handleSuggestionPreview(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sessionId is required"})
 		return
 	}
+	if req.Limit < 0 || req.Limit > suggest.MaxPreviewLimit {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be between 0 and 200"})
+		return
+	}
 
 	res, err := s.suggest.Preview(req.SessionID, req.Chain, req.Candidate, req.Limit)
 	if err != nil {
