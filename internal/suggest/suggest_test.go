@@ -110,3 +110,51 @@ func TestSuggestNestedAllowedFieldsSubjectPrefixAndMasking(t *testing.T) {
 		t.Fatalf("expected ErrMaxDepthReached at depth 5, got %v", err)
 	}
 }
+
+func TestSuggestIgnoresMultiLabelPublicSuffixes(t *testing.T) {
+	mgr := NewManager(DefaultTTL)
+	emails := []Email{
+		{ID: "e1", From: []string{"alerts@mail.hsbc.com.cn"}},
+		{ID: "e2", From: []string{"notice@service.cmbchina.com.cn"}},
+		{ID: "e3", From: []string{"noreply@mail.bank.com.hk"}},
+		{ID: "e4", From: []string{"noreply@sub.bank.com.hk"}},
+		{ID: "e5", From: []string{"info@shop.co.uk"}},
+		{ID: "e6", From: []string{"info@news.shop.co.uk"}},
+		{ID: "e7", From: []string{"hi@portal.sh.cn"}},
+		{ID: "e8", From: []string{"hi@foo.eu.org"}},
+		{ID: "e9", From: []string{"hi@bar.eu.org"}},
+	}
+	sid, _, _ := mgr.Create("Archive", true, emails, false)
+
+	res, err := mgr.Query(sid, nil, rules.FieldFrom, 0, 50)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+
+	forbidden := map[string]bool{
+		"com.cn": true, "*.com.cn": true,
+		"com.hk": true, "*.com.hk": true,
+		"co.uk": true, "*.co.uk": true,
+		"sh.cn": true, "*.sh.cn": true,
+		"eu.org": true, "*.eu.org": true,
+	}
+	for _, c := range res.Candidates {
+		if forbidden[c.Pattern] {
+			t.Fatalf("must NOT suggest public suffix candidate: %+v", c)
+		}
+	}
+
+	// Ensure real registrable domains/subdomains are still suggested (e.g. bank.com.hk and shop.co.uk).
+	var sawBankHK, sawShopUK bool
+	for _, c := range res.Candidates {
+		if c.Pattern == "*.bank.com.hk" || c.Pattern == "bank.com.hk" {
+			sawBankHK = true
+		}
+		if c.Pattern == "shop.co.uk" {
+			sawShopUK = true
+		}
+	}
+	if !sawBankHK || !sawShopUK {
+		t.Fatalf("expected registrable domains bank.com.hk and shop.co.uk to still appear, got %+v", res.Candidates)
+	}
+}

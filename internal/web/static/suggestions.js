@@ -309,11 +309,33 @@
       const previewList = document.createElement("div");
       previewList.className = "sug-preview-list hidden";
 
+      let previewOpen = false;
+      let previewDirty = true;
+
       const previewBtn = document.createElement("button");
       previewBtn.type = "button";
       previewBtn.className = "btn-sm";
       previewBtn.textContent = "展开预览";
+      previewBtn.setAttribute("aria-expanded", "false");
+
+      const markPreviewDirty = () => {
+        previewDirty = true;
+        if (previewOpen) {
+          previewBtn.textContent = "更新预览";
+        }
+      };
+      modeSel.addEventListener("change", markPreviewDirty);
+      patInput.addEventListener("input", markPreviewDirty);
+      negCb.addEventListener("change", markPreviewDirty);
+
       previewBtn.addEventListener("click", async () => {
+        if (previewOpen && !previewDirty) {
+          previewOpen = false;
+          previewList.classList.add("hidden");
+          previewBtn.textContent = "展开预览";
+          previewBtn.setAttribute("aria-expanded", "false");
+          return;
+        }
         showMsg(els.err, "");
         previewBtn.disabled = true;
         try {
@@ -330,6 +352,10 @@
           cntBadge.textContent = `命中 ${prev.totalMatched} 封`;
           clearChildren(previewList);
           previewList.classList.remove("hidden");
+          previewOpen = true;
+          previewDirty = false;
+          previewBtn.textContent = "收起预览";
+          previewBtn.setAttribute("aria-expanded", "true");
           if (!prev.items || !prev.items.length) {
             const empty = document.createElement("div");
             empty.className = "hint";

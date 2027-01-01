@@ -431,10 +431,13 @@ func suggestAddressModes(emails []Email, field rules.Field) []Candidate {
 			}
 			addHit(rules.MatchDomain, domain, idx)
 
-			// Emit domain_and_subdomains and subdomain for every valid parent domain (>= 1 dot).
+			// Emit domain_and_subdomains and subdomain for every registrable parent domain (skip public suffixes like com.cn, com.hk, co.uk).
 			labels := strings.Split(domain, ".")
 			for i := 0; i <= len(labels)-2; i++ {
 				parent := strings.Join(labels[i:], ".")
+				if isMultiLabelPublicSuffix(parent) {
+					break
+				}
 				addHit(rules.MatchDomainAndSubdomains, parent, idx)
 				if i > 0 {
 					addHit(rules.MatchSubdomain, "*."+parent, idx)
@@ -488,6 +491,60 @@ func isBetterDedupCandidate(a, b Candidate) bool {
 		return len(a.Pattern) > len(b.Pattern)
 	}
 	return a.Pattern < b.Pattern
+}
+
+var publicSuffixSLDs = map[string]bool{
+	"ac": true, "ad": true, "biz": true, "co": true, "com": true,
+	"ed": true, "edu": true, "go": true, "gov": true, "gr": true,
+	"idv": true, "info": true, "lg": true, "ltd": true, "me": true,
+	"mil": true, "ne": true, "net": true, "nic": true, "or": true,
+	"org": true, "plc": true, "sch": true,
+}
+
+var publicSuffixCCs = map[string]bool{
+	"ae": true, "ar": true, "au": true, "bd": true, "bh": true, "br": true,
+	"cl": true, "cn": true, "dz": true, "ec": true, "eg": true, "es": true,
+	"fr": true, "gh": true, "gr": true, "hk": true, "hu": true, "id": true,
+	"il": true, "in": true, "it": true, "jo": true, "jp": true, "ke": true,
+	"kr": true, "kw": true, "lb": true, "lk": true, "ma": true, "mo": true,
+	"mx": true, "my": true, "ng": true, "nz": true, "om": true, "pe": true,
+	"ph": true, "pk": true, "pl": true, "pt": true, "qa": true, "ro": true,
+	"ru": true, "sa": true, "sg": true, "th": true, "tn": true, "tr": true,
+	"tw": true, "tz": true, "ua": true, "uk": true, "uy": true, "ve": true,
+	"vn": true, "za": true, "zw": true,
+}
+
+var cnRegionalSuffixes = map[string]bool{
+	"ah": true, "bj": true, "cq": true, "fj": true, "gd": true, "gs": true,
+	"gx": true, "gz": true, "ha": true, "hb": true, "he": true, "hi": true,
+	"hk": true, "hl": true, "hn": true, "jl": true, "js": true, "jx": true,
+	"ln": true, "mo": true, "nm": true, "nx": true, "qh": true, "sc": true,
+	"sd": true, "sh": true, "sn": true, "sx": true, "tj": true, "tw": true,
+	"xj": true, "xz": true, "yn": true, "zj": true,
+}
+
+var extraPublicSuffixes = map[string]bool{
+	"eu.org": true,
+}
+
+// isMultiLabelPublicSuffix reports whether a two-label domain is a common ccTLD
+// or well-known public suffix (e.g. com.cn, com.hk, co.uk, co.jp, sh.cn, eu.org)
+// that must never be suggested as a matchable domain or *.subdomain rule.
+func isMultiLabelPublicSuffix(domain string) bool {
+	if extraPublicSuffixes[domain] {
+		return true
+	}
+	sld, cc, ok := strings.Cut(domain, ".")
+	if !ok || strings.ContainsRune(cc, '.') {
+		return false
+	}
+	if publicSuffixSLDs[sld] && publicSuffixCCs[cc] {
+		return true
+	}
+	if cc == "cn" && cnRegionalSuffixes[sld] {
+		return true
+	}
+	return false
 }
 
 // suggestSubjectPrefixes extracts ONLY high-frequency common prefixes (no word segmentation).
