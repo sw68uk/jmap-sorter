@@ -67,14 +67,23 @@ func TestSecurityHardConstraintsOnWire(t *testing.T) {
 					Properties []string `json:"properties"`
 				}
 				_ = json.Unmarshal(mc[1], &args)
-				if !slices.Equal(args.Properties, []string{"from", "mailboxIds"}) {
-					t.Fatalf("Email/get MUST request strictly [from, mailboxIds], got %v", args.Properties)
+				wantProps := []string{"from", "to", "subject", "mailboxIds"}
+				if !slices.Equal(args.Properties, wantProps) {
+					t.Fatalf("Email/get MUST request strictly %v, got %v", wantProps, args.Properties)
+				}
+				for _, p := range args.Properties {
+					switch p {
+					case "bodyValues", "textBody", "htmlBody", "attachments", "bodyStructure":
+						t.Fatalf("Email/get MUST never request body or attachment field %q", p)
+					}
 				}
 				resps = append(resps, []any{"Email/get", map[string]any{
 					"state": "s1",
 					"list": []Email{{
 						ID:         "e1",
 						From:       []EmailAddress{{Email: "noreply@github.com"}},
+						To:         []EmailAddress{{Email: "alice@example.com"}},
+						Subject:    "Security alert",
 						MailboxIDs: map[string]bool{"arch-id": true},
 					}},
 				}, callID})

@@ -208,11 +208,20 @@ func (s *Sorter) Reconfigure(cfg config.Config, client JMAPClient) {
 
 func (s *Sorter) EnabledRuleCount() int {
 	_, list := s.store.GetRules()
+	return countEnabledActionableRules(list)
+}
+
+func countEnabledActionableRules(list []rules.Rule) int {
 	n := 0
 	for _, r := range list {
-		if r.Enabled {
-			n++
+		if !r.Enabled {
+			continue
 		}
+		if r.Action == rules.ActionSkip {
+			n += countEnabledActionableRules(r.Children)
+			continue
+		}
+		n++
 	}
 	return n
 }
@@ -401,12 +410,7 @@ func (s *Sorter) SetNextScanAt(t time.Time) {
 
 func (s *Sorter) Status() Status {
 	rev, list := s.store.GetRules()
-	enabledCount := 0
-	for _, r := range list {
-		if r.Enabled {
-			enabledCount++
-		}
-	}
+	enabledCount := countEnabledActionableRules(list)
 	st := s.store.GetState()
 
 	s.mu.Lock()
@@ -864,8 +868,8 @@ func (s *Sorter) executeScan(ctx context.Context, mode string, dryRun bool, sour
 
 	folders := newFolderResolver(client, archive.ID, mailboxes, allowedTargets, sharedRestricted)
 
-	startRulesRev, ruleList := s.store.GetRules()
-	matcher := rules.NewMatcher(ruleList)
+	startRulesRev, ruleList, groupOrder := s.store.GetRuleSet()
+	matcher := rules.NewGroupedMatcher(ruleList, groupOrder)
 	st := s.store.GetState()
 
 	var finalQueryState string
@@ -1341,11 +1345,14 @@ func (s *Sorter) runFull(
 }
 
 type plannedMove struct {
-	emailID string
-	rule    rules.Rule
-	from    string
-	source  string
-	target  string
+	emailID      string
+	rule         rules.Rule
+	field        string
+	from         string
+	matchedValue string
+	subject      string
+	source       string
+	target       string
 }
 
 func (s *Sorter) processBatch(
@@ -1364,6 +1371,10 @@ func (s *Sorter) processBatch(
 	for _, em := range emails {
 		byID[em.ID] = em
 	}
+
+	s.mu.Lock()
+	includeSubject := s.cfg.HistoryIncludeSubject
+	s.mu.Unlock()
 
 	movedSet := make(map[string]struct{})
 	moves := make(map[string]string)
@@ -1385,53 +1396,83 @@ func (s *Sorter) processBatch(
 		}
 
 		prog.Scanned++
-		matchedRule, matchedFrom, hit := matcher.Match(em.FromEmails())
+		fromList := em.FromEmails()
+		matchRes, hit := matcher.MatchEmail(rules.EmailMeta{
+			From:    fromList,
+			To:      em.ToEmails(),
+			Subject: em.Subject,
+		})
 		if !hit {
 			continue
 		}
 		prog.Matched++
 
-		// Avoid unnecessary mailbox creation or churn when reorganizing emails already in their target folder.
-		if existingTargetID, exists := folders.lookupExisting(matchedRule.Target); exists && existingTargetID == sourceMailboxID {
+		matchedRule := matchRes.Rule
+		targetPath := matchRes.Target
+		displayFrom := ""
+		if len(fromList) > 0 {
+			displayFrom = fromList[0]
+		}
+		matchedVal := ""
+		if matchRes.MatchedField == rules.FieldFrom {
+			displayFrom = matchRes.MatchedValue
+		} else if matchRes.MatchedField == rules.FieldTo {
+			matchedVal = matchRes.MatchedValue
+		}
+		historySubject := ""
+		if includeSubject && em.Subject != "" {
+			historySubject = rules.SanitizeSubjectForHistory(em.Subject, rules.DefaultMaxHistorySubjectRunes)
+		}
+
+		// Avoid unnecessary mailbox creation or churn when emails are already in their target folder (including Archive root).
+		if existingTargetID, exists := folders.lookupExisting(targetPath); exists && existingTargetID == sourceMailboxID {
 			prog.SkippedSame++
 			continue
 		}
 
-		targetID, createdCount, createdEvents, err := folders.resolveOrCreate(ctx, matchedRule.Target, dryRun)
+		targetID, createdCount, createdEvents, err := folders.resolveOrCreate(ctx, targetPath, dryRun)
 		if err != nil {
 			prog.Failed++
 			historyEntries = append(historyEntries, store.HistoryEntry{
-				Timestamp: now,
-				RuleID:    matchedRule.ID,
-				RuleName:  matchedRule.Name,
-				MatchMode: string(matchedRule.MatchMode),
-				Pattern:   matchedRule.Pattern,
-				From:      matchedFrom,
-				Source:    sourcePath,
-				Target:    matchedRule.Target,
-				DryRun:    dryRun,
-				Result:    "failed",
-				Error:     err.Error(),
+				Timestamp:    now,
+				RuleID:       matchedRule.ID,
+				RuleName:     matchedRule.Name,
+				Field:        string(matchRes.MatchedField),
+				MatchMode:    string(matchedRule.MatchMode),
+				Negate:       matchedRule.Negate,
+				Pattern:      matchedRule.Pattern,
+				From:         displayFrom,
+				MatchedValue: matchedVal,
+				Subject:      historySubject,
+				Source:       sourcePath,
+				Target:       targetPath,
+				DryRun:       dryRun,
+				Result:       "failed",
+				Error:        err.Error(),
 			})
 			continue
 		}
 		prog.CreatedFolders += createdCount
-		for _, targetPath := range createdEvents {
+		for _, createdPath := range createdEvents {
 			result := "created_mailbox"
 			if dryRun {
 				result = "would_create_mailbox"
 			}
 			historyEntries = append(historyEntries, store.HistoryEntry{
-				Timestamp: now,
-				RuleID:    matchedRule.ID,
-				RuleName:  matchedRule.Name,
-				MatchMode: string(matchedRule.MatchMode),
-				Pattern:   matchedRule.Pattern,
-				From:      matchedFrom,
-				Source:    sourcePath,
-				Target:    targetPath,
-				DryRun:    dryRun,
-				Result:    result,
+				Timestamp:    now,
+				RuleID:       matchedRule.ID,
+				RuleName:     matchedRule.Name,
+				Field:        string(matchRes.MatchedField),
+				MatchMode:    string(matchedRule.MatchMode),
+				Negate:       matchedRule.Negate,
+				Pattern:      matchedRule.Pattern,
+				From:         displayFrom,
+				MatchedValue: matchedVal,
+				Subject:      historySubject,
+				Source:       sourcePath,
+				Target:       createdPath,
+				DryRun:       dryRun,
+				Result:       result,
 			})
 		}
 
@@ -1441,11 +1482,14 @@ func (s *Sorter) processBatch(
 		}
 
 		plans = append(plans, plannedMove{
-			emailID: id,
-			rule:    matchedRule,
-			from:    matchedFrom,
-			source:  sourcePath,
-			target:  matchedRule.Target,
+			emailID:      id,
+			rule:         matchedRule,
+			field:        string(matchRes.MatchedField),
+			from:         displayFrom,
+			matchedValue: matchedVal,
+			subject:      historySubject,
+			source:       sourcePath,
+			target:       targetPath,
 		})
 		moves[id] = targetID
 	}
@@ -1454,16 +1498,20 @@ func (s *Sorter) processBatch(
 		for _, p := range plans {
 			prog.WouldMove++
 			historyEntries = append(historyEntries, store.HistoryEntry{
-				Timestamp: now,
-				RuleID:    p.rule.ID,
-				RuleName:  p.rule.Name,
-				MatchMode: string(p.rule.MatchMode),
-				Pattern:   p.rule.Pattern,
-				From:      p.from,
-				Source:    p.source,
-				Target:    p.target,
-				DryRun:    true,
-				Result:    "would_move",
+				Timestamp:    now,
+				RuleID:       p.rule.ID,
+				RuleName:     p.rule.Name,
+				Field:        p.field,
+				MatchMode:    string(p.rule.MatchMode),
+				Negate:       p.rule.Negate,
+				Pattern:      p.rule.Pattern,
+				From:         p.from,
+				MatchedValue: p.matchedValue,
+				Subject:      p.subject,
+				Source:       p.source,
+				Target:       p.target,
+				DryRun:       true,
+				Result:       "would_move",
 			})
 		}
 		if err := s.store.AppendHistory(historyEntries); err != nil {
@@ -1482,33 +1530,41 @@ func (s *Sorter) processBatch(
 				movedSet[p.emailID] = struct{}{}
 				prog.Moved++
 				historyEntries = append(historyEntries, store.HistoryEntry{
-					Timestamp: now,
-					RuleID:    p.rule.ID,
-					RuleName:  p.rule.Name,
-					MatchMode: string(p.rule.MatchMode),
-					Pattern:   p.rule.Pattern,
-					From:      p.from,
-					Source:    p.source,
-					Target:    p.target,
-					DryRun:    false,
-					Result:    "moved",
+					Timestamp:    now,
+					RuleID:       p.rule.ID,
+					RuleName:     p.rule.Name,
+					Field:        p.field,
+					MatchMode:    string(p.rule.MatchMode),
+					Negate:       p.rule.Negate,
+					Pattern:      p.rule.Pattern,
+					From:         p.from,
+					MatchedValue: p.matchedValue,
+					Subject:      p.subject,
+					Source:       p.source,
+					Target:       p.target,
+					DryRun:       false,
+					Result:       "moved",
 				})
 				continue
 			}
 			if reason, failed := setRes.NotUpdated[p.emailID]; failed {
 				prog.Failed++
 				historyEntries = append(historyEntries, store.HistoryEntry{
-					Timestamp: now,
-					RuleID:    p.rule.ID,
-					RuleName:  p.rule.Name,
-					MatchMode: string(p.rule.MatchMode),
-					Pattern:   p.rule.Pattern,
-					From:      p.from,
-					Source:    p.source,
-					Target:    p.target,
-					DryRun:    false,
-					Result:    "failed",
-					Error:     reason,
+					Timestamp:    now,
+					RuleID:       p.rule.ID,
+					RuleName:     p.rule.Name,
+					Field:        p.field,
+					MatchMode:    string(p.rule.MatchMode),
+					Negate:       p.rule.Negate,
+					Pattern:      p.rule.Pattern,
+					From:         p.from,
+					MatchedValue: p.matchedValue,
+					Subject:      p.subject,
+					Source:       p.source,
+					Target:       p.target,
+					DryRun:       false,
+					Result:       "failed",
+					Error:        reason,
 				})
 			}
 		}
@@ -1717,4 +1773,108 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// SampledEmail holds lightweight metadata sampled for rule suggestions.
+type SampledEmail struct {
+	ID         string
+	MailboxID  string
+	SourcePath string
+	From       []string
+	To         []string
+	Subject    string
+}
+
+// SampleEmails fetches metadata (from, to, subject, mailboxIds) from a strictly scoped Archive path.
+// It never touches INBOX or any folder outside Archive, and never fetches body/HTML/attachments.
+func (s *Sorter) SampleEmails(ctx context.Context, sourcePath string, recursive bool, maxEmails int) ([]SampledEmail, bool, error) {
+	s.mu.Lock()
+	client := s.client
+	batchSize := s.effectiveBatch
+	allowedTargets := append([]string(nil), s.cfg.AllowedTargets...)
+	s.mu.Unlock()
+
+	if client == nil {
+		return nil, false, ErrNotConfigured
+	}
+	if batchSize <= 0 {
+		batchSize = 200
+	}
+
+	mailboxes, _, err := client.GetMailboxes(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	archive, err := jmap.FindArchive(mailboxes)
+	if err != nil {
+		return nil, false, err
+	}
+	subtree, _, _ := buildArchiveSubtreeInfo(archive, mailboxes, allowedTargets)
+	scoped, _, err := filterSubtreeScope(subtree, sourcePath, recursive)
+	if err != nil {
+		return nil, false, err
+	}
+
+	var out []SampledEmail
+	truncated := false
+	for _, folder := range scoped {
+		position := 0
+		for {
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			limit := batchSize
+			if maxEmails > 0 {
+				remaining := maxEmails - len(out)
+				if remaining <= 0 {
+					truncated = true
+					return out, truncated, nil
+				}
+				if limit > remaining {
+					limit = remaining
+				}
+			}
+			page, err := client.QueryPageAndGet(ctx, jmap.QueryPageParams{
+				ArchiveID: folder.id,
+				Limit:     limit,
+				Position:  position,
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			if len(page.IDs) == 0 {
+				break
+			}
+			byID := make(map[string]jmap.Email, len(page.Emails))
+			for _, em := range page.Emails {
+				byID[em.ID] = em
+			}
+			for _, id := range page.IDs {
+				em, ok := byID[id]
+				if !ok || !em.MailboxIDs[folder.id] {
+					continue
+				}
+				out = append(out, SampledEmail{
+					ID:         em.ID,
+					MailboxID:  folder.id,
+					SourcePath: folder.path,
+					From:       em.FromEmails(),
+					To:         em.ToEmails(),
+					Subject:    em.Subject,
+				})
+				if maxEmails > 0 && len(out) >= maxEmails {
+					// Check if there are likely more emails on this page or subsequent pages.
+					if len(page.IDs) >= limit {
+						truncated = true
+					}
+					return out, truncated, nil
+				}
+			}
+			if len(page.IDs) < limit {
+				break
+			}
+			position += len(page.IDs)
+		}
+	}
+	return out, truncated, nil
 }

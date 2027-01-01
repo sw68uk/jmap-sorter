@@ -17,6 +17,8 @@ import (
 type fakeEmail struct {
 	id         string
 	from       string
+	to         string
+	subject    string
 	receivedAt int
 	mailboxes  map[string]bool
 }
@@ -63,11 +65,17 @@ func newFakeJMAP() *fakeJMAP {
 }
 
 func (f *fakeJMAP) addEmail(id, from string, receivedAt int, mailboxID string) {
+	f.addEmailMeta(id, from, "", "", receivedAt, mailboxID)
+}
+
+func (f *fakeJMAP) addEmailMeta(id, from, to, subject string, receivedAt int, mailboxID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.emails[id] = &fakeEmail{
 		id:         id,
 		from:       from,
+		to:         to,
+		subject:    subject,
 		receivedAt: receivedAt,
 		mailboxes:  map[string]bool{mailboxID: true},
 	}
@@ -187,9 +195,15 @@ func (f *fakeJMAP) QueryPageAndGet(ctx context.Context, p jmap.QueryPageParams) 
 		for k, v := range em.mailboxes {
 			mbs[k] = v
 		}
+		var toList []jmap.EmailAddress
+		if em.to != "" {
+			toList = []jmap.EmailAddress{{Email: em.to}}
+		}
 		emails = append(emails, jmap.Email{
 			ID:         em.id,
 			From:       []jmap.EmailAddress{{Email: em.from}},
+			To:         toList,
+			Subject:    em.subject,
 			MailboxIDs: mbs,
 		})
 	}
@@ -252,9 +266,15 @@ func (f *fakeJMAP) GetEmails(_ context.Context, ids []string) ([]jmap.Email, str
 		for k, v := range em.mailboxes {
 			mbs[k] = v
 		}
+		var toList []jmap.EmailAddress
+		if em.to != "" {
+			toList = []jmap.EmailAddress{{Email: em.to}}
+		}
 		out = append(out, jmap.Email{
 			ID:         em.id,
 			From:       []jmap.EmailAddress{{Email: em.from}},
+			To:         toList,
+			Subject:    em.subject,
 			MailboxIDs: mbs,
 		})
 	}
@@ -874,5 +894,87 @@ func TestIncrementalHandlesStalwartRemovedInsteadOfAddedInO1(t *testing.T) {
 	}
 	if !fake.emails["unmatched-old"].mailboxes["archive"] {
 		t.Fatalf("expected unmatched-old to stay in Archive")
+	}
+}
+
+func TestGroupedRulesArchiveRootAndMaskedHistorySubject(t *testing.T) {
+	st, err := store.Open(t.TempDir(), 50)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	ruleList := []rules.Rule{
+		{
+			ID: "skip-gh", Enabled: true, Field: rules.FieldFrom, MatchMode: rules.MatchDomainAndSubdomains, Pattern: "github.com",
+			Action: rules.ActionSkip,
+			Children: []rules.Rule{
+				{
+					ID: "gh-otp", Name: "OTP", Enabled: true, Field: rules.FieldSubject, MatchMode: rules.MatchSubjectContains, Pattern: "verification code",
+					Action: rules.ActionMove, Target: "Archive/Security",
+				},
+			},
+		},
+		{
+			ID: "keep-root", Name: "KeepRoot", Enabled: true, Field: rules.FieldFrom, MatchMode: rules.MatchDomainAndSubdomains, Pattern: "github.com",
+			Action: rules.ActionMove, Target: "Archive",
+		},
+		{
+			ID: "to-alias", Name: "Alias", Enabled: true, Field: rules.FieldTo, MatchMode: rules.MatchExactWithSubaddress, Pattern: "me@example.com",
+			Action: rules.ActionMove, Target: "Archive/Alias",
+		},
+	}
+	if _, _, err := st.SaveRuleSet(ruleList, []string{rules.SkipGroupKey, "Archive", "Archive/Alias"}); err != nil {
+		t.Fatalf("SaveRuleSet: %v", err)
+	}
+
+	fake := newFakeJMAP()
+	fake.mailboxes = append(fake.mailboxes,
+		jmap.Mailbox{ID: "mb-sec", Name: "Security", ParentID: "archive"},
+		jmap.Mailbox{ID: "mb-alias", Name: "Alias", ParentID: "archive"},
+	)
+	fake.addEmailMeta("e-otp", "noreply@github.com", "me@example.com", "Your verification code is 654321", 1, "archive")
+	fake.addEmailMeta("e-stay", "noreply@github.com", "me@example.com", "Weekly digest", 2, "archive")
+	fake.addEmailMeta("e-back", "friend@other.example", "me+news@example.com", "Hello", 3, "archive")
+	fake.addEmailMeta("e-move-to-root", "noreply@github.com", "me@example.com", "Old notice", 4, "mb-alias")
+
+	sr := New(config.Config{BatchSize: 10, HistoryLimit: 50, HistoryIncludeSubject: true}, fake, st, nil)
+	if err := sr.RunOnce(context.Background(), ModeFull, false); err != nil {
+		t.Fatalf("RunOnce full: %v", err)
+	}
+
+	if fake.emails["e-otp"].mailboxes["archive"] || !fake.emails["e-otp"].mailboxes["mb-sec"] {
+		t.Fatalf("expected e-otp moved to Archive/Security, got %v", fake.emails["e-otp"].mailboxes)
+	}
+	if !fake.emails["e-stay"].mailboxes["archive"] {
+		t.Fatalf("expected e-stay to remain in Archive root (skippedSame), got %v", fake.emails["e-stay"].mailboxes)
+	}
+	if sr.Status().Progress.SkippedSame != 1 {
+		t.Fatalf("expected SkippedSame=1 for Archive root target, got %+v", sr.Status().Progress)
+	}
+	if !fake.emails["e-back"].mailboxes["mb-alias"] {
+		t.Fatalf("expected e-back matched by To subaddress moved to Archive/Alias, got %v", fake.emails["e-back"].mailboxes)
+	}
+
+	var sawMaskedOTP bool
+	for _, h := range st.GetHistory() {
+		if h.RuleID == "gh-otp" {
+			sawMaskedOTP = true
+			if h.Field != "subject" {
+				t.Fatalf("expected field=subject in history, got %q", h.Field)
+			}
+			if h.Subject != "Your verification code is ***" {
+				t.Fatalf("expected masked subject in history, got %q", h.Subject)
+			}
+		}
+	}
+	if !sawMaskedOTP {
+		t.Fatalf("expected history entry for gh-otp")
+	}
+
+	// Reorganize from Archive/Alias moves e-move-to-root back into Archive root!
+	if err := sr.RunOnceWithOptions(context.Background(), ModeReorganize, false, "Archive/Alias", false); err != nil {
+		t.Fatalf("reorganize Archive/Alias: %v", err)
+	}
+	if fake.emails["e-move-to-root"].mailboxes["mb-alias"] || !fake.emails["e-move-to-root"].mailboxes["archive"] {
+		t.Fatalf("expected e-move-to-root moved back to Archive root, got %v", fake.emails["e-move-to-root"].mailboxes)
 	}
 }

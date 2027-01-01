@@ -107,12 +107,24 @@ type EmailAddress struct {
 type Email struct {
 	ID         string          `json:"id"`
 	From       []EmailAddress  `json:"from"`
+	To         []EmailAddress  `json:"to"`
+	Subject    string          `json:"subject"`
 	MailboxIDs map[string]bool `json:"mailboxIds"`
 }
 
 func (e Email) FromEmails() []string {
 	out := make([]string, 0, len(e.From))
 	for _, a := range e.From {
+		if a.Email != "" {
+			out = append(out, a.Email)
+		}
+	}
+	return out
+}
+
+func (e Email) ToEmails() []string {
+	out := make([]string, 0, len(e.To))
+	for _, a := range e.To {
 		if a.Email != "" {
 			out = append(out, a.Email)
 		}
@@ -551,7 +563,7 @@ func (c *Client) GetArchiveQueryState(ctx context.Context, archiveID string) (st
 }
 
 // QueryPageAndGet chains Email/query and Email/get (via #ids result reference) in a single HTTP request.
-// HARD CONSTRAINT: Email/get strictly requests only ["from", "mailboxIds"].
+// HARD CONSTRAINT: Email/get strictly requests only ["from", "to", "subject", "mailboxIds"] (never body/HTML/attachments).
 func (c *Client) QueryPageAndGet(ctx context.Context, p QueryPageParams) (QueryPageResult, error) {
 	sess, err := c.ensureSession(ctx)
 	if err != nil {
@@ -578,7 +590,7 @@ func (c *Client) QueryPageAndGet(ctx context.Context, p QueryPageParams) (QueryP
 			"name":     "Email/query",
 			"path":     "/ids",
 		},
-		"properties": []string{"from", "mailboxIds"},
+		"properties": []string{"from", "to", "subject", "mailboxIds"},
 	}
 
 	resps, err := c.call(ctx, [][]any{
@@ -686,7 +698,7 @@ func (c *Client) QueryChanges(ctx context.Context, archiveID, sinceQueryState st
 	}, nil
 }
 
-// GetEmails fetches ONLY ["from", "mailboxIds"] for the specified email IDs.
+// GetEmails fetches ONLY ["from", "to", "subject", "mailboxIds"] for the specified email IDs (never body/HTML/attachments).
 func (c *Client) GetEmails(ctx context.Context, ids []string) ([]Email, string, error) {
 	if len(ids) == 0 {
 		return nil, "", nil
@@ -700,7 +712,7 @@ func (c *Client) GetEmails(ctx context.Context, ids []string) ([]Email, string, 
 		{"Email/get", map[string]any{
 			"accountId":  sess.AccountID,
 			"ids":        ids,
-			"properties": []string{"from", "mailboxIds"},
+			"properties": []string{"from", "to", "subject", "mailboxIds"},
 		}, "g0"},
 	})
 	if err != nil {

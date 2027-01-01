@@ -35,9 +35,10 @@ type Config struct {
 	BatchSize           int
 	BatchSizeConfigured bool
 	BatchPause          time.Duration
-	AllowedTargets      []string
-	HistoryLimit        int
-	DryRun              bool
+	AllowedTargets        []string
+	HistoryLimit          int
+	HistoryIncludeSubject bool
+	DryRun                bool
 }
 
 type Overrides struct {
@@ -66,9 +67,10 @@ func Load(overrides Overrides) (Config, error) {
 		ScanInterval:        DefaultScanInterval,
 		JMAPEventSource:     true,
 		EventSourceDebounce: DefaultEventSourceDebounce,
-		BatchSize:           DefaultBatchSizeFallback,
-		BatchPause:          DefaultBatchPause,
-		HistoryLimit:        DefaultHistoryLimit,
+		BatchSize:             DefaultBatchSizeFallback,
+		BatchPause:            DefaultBatchPause,
+		HistoryLimit:          DefaultHistoryLimit,
+		HistoryIncludeSubject: true,
 	}
 
 	if overrides.DataDir != "" {
@@ -95,6 +97,9 @@ func Load(overrides Overrides) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.DryRun, err = parseBoolEnv("DRY_RUN", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.HistoryIncludeSubject, err = parseBoolEnv("HISTORY_INCLUDE_SUBJECT", true); err != nil {
 		return Config{}, err
 	}
 	if overrides.DryRun {
