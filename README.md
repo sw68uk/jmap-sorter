@@ -7,19 +7,21 @@ A minimal, zero-dependency Go utility that connects to Stalwart over **JMAP** an
 ## Security & Privacy Guarantees
 
 - **Archive root only**: `Email/query` and `Email/queryChanges` strictly filter `inMailbox: archiveID` (non-recursive per RFC 8620 §5.5), and `Email/get` results are double-checked locally before matching. `INBOX`, `Sent`, `Drafts`, `Junk`, `Trash`, and existing subfolders are never scanned.
-- **Zero body fetching**: `Email/get` is hardcoded to request only `["from", "mailboxIds"]`. Subjects, bodies, HTML, and attachments are never read.
+- **Zero body fetching**: `Email/get` is hardcoded to request only `["from", "to", "subject", "mailboxIds"]`. Bodies, HTML, and attachments are never read. History entries and rule-suggestion previews automatically mask detected verification codes/OTPs in `subject` (`***`) and truncate to ≤120 characters; subjects are never written to `slog` logs (toggle persistence via `HISTORY_INCLUDE_SUBJECT`).
 - **Move only**: `Email/set` updates only `mailboxIds/<archiveID>: null` and `mailboxIds/<targetID>: true`. It never modifies `keywords` (e.g. `$seen`) and never calls `destroy`.
-- **Target whitelist**: Rules must target `Archive/<subfolder>` (multi-level supported, e.g. `Archive/Finance/Bills`), blocking traversal and invalid segments. Optional `ALLOWED_TARGETS` adds a strict deployment-side allowlist.
+- **Target whitelist**: Rules must target `Archive` itself or `Archive/<subfolder>` (multi-level supported, e.g. `Archive/Finance/Bills`), blocking traversal and invalid segments. Optional `ALLOWED_TARGETS` adds a strict deployment-side allowlist.
 - **Minimal attack surface**: Zero third-party Go dependencies, `CGO_ENABLED=0` static binary, `FROM scratch` container running as UID `65532`, hardened `compose.yaml` (`read_only`, `cap_drop: ALL`, `no-new-privileges`).
 - **Web authentication & encrypted secrets**: Uses a 4-step **Web Onboarding Wizard** (`/onboarding`) — no environment variables are required to start the Web UI. On first startup, high-entropy random admin credentials are generated, prefilled in Step 1 (editable), and persisted only as a salted `PBKDF2-SHA256` hash in `/data/auth.json` (`0600`). Your Stalwart API Key is encrypted at rest (`AES-256-GCM` via `/data/master.key`, `0600`) inside `/data/config.json`. Uses a dedicated `/login` form with `HttpOnly` + `SameSite=Strict` session cookies (no HTTP Basic Auth popup), strict CSP, same-origin CSRF checks, and login failure rate limiting.
 
 ## Features
 
-- **Rule matching modes** (evaluated top-to-bottom, First-Match-Wins):
-  - `domain_and_subdomains` *(default)*: `github.com` matches `github.com` and any `*.github.com` subdomain (not `notgithub.com`).
-  - `exact`: exact email address (`noreply@github.com`).
-  - `domain`: apex domain only (`github.com`).
-  - `subdomain`: subdomains only (`*.github.com`, excluding apex).
+- **Grouped, nested rule engine (v2)**:
+  - **Fields**: `from`, `to`, and `subject` (empty fields never match, including negated rules).
+  - **Address match modes** (auto-sorted by precision): `exact`, `exact_with_subaddress` (auto-strips `+tag` per RFC 5233), `domain`, `subdomain` (`*.`), and `domain_and_subdomains` *(default)*.
+  - **Subject match modes** (case-insensitive, auto-sorted by precision): `subject_exact`, `subject_prefix`, `subject_suffix`, `subject_contains`.
+  - **Grouping, drag-and-drop, nesting & `skip`**: Top-level rules group by target folder (including `Archive` itself, or `跳过（继续匹配）` for `action: "skip"` filter parents). Groups are evaluated in user drag-and-drop order (newly created subfolder groups default above their parent); within a group or nested level, rules sort deterministically by `from → to → subject`, precision, pattern length descending, and non-negated first. Supports up to **4 levels** of nesting and `negate` on child rules (depth ≥ 2). Existing v1 `rules.json` upgrades automatically (backing up `rules.v1.bak.json`).
+- **Rule Suggestions**:
+  - Sample a scoped `Archive` path (in-memory TTL session, never persisted, `1,000 / 5,000 / all` cap), view the top 3 deduplicated candidates (keeping highest-precision mode when match sets are identical), cycle through more (3 at a time), expand OTP-masked `From / To / Subject` previews, edit and re-preview live, drill down up to 4 nested levels (no duplicate address fields; `subject` may repeat using common-prefix extraction), and save directly as a production rule.
 - **Large Archive efficiency**:
   - Steady-state incremental scanning via `Email/queryChanges` (`O(new archived emails)`).
   - Full scans stream in batches using JMAP `#ids` result references, single-batch `Email/set` updates, `anchor` pagination (with `anchorNotFound` fallback), and an end-of-scan `queryChanges(sinceQueryState: startQueryState)` catch-up pass so even older emails archived mid-scan are never missed.
@@ -32,7 +34,8 @@ A minimal, zero-dependency Go utility that connects to Stalwart over **JMAP** an
   - **4-step Web Onboarding Wizard** (`/onboarding`) and **System Settings** (`/settings`): configure admin username/password, auto-discover JMAP session from your Stalwart base URL, run non-destructive API Key permission verification, and pick which account's `Archive` to manage (with an `INBOX` visibility check to verify ACL isolation).
   - **Monitor Start/Stop & Safety Locks**: explicit Start/Stop button for SSE + polling, empty-rules protection (disallows starting monitoring or scanning when no enabled rules exist), and rule-edit locking while monitoring is running.
   - **Writable-folder dropdown & in-UI "Create & Share Subfolder"**: Rule targets are selected strictly from verified writable folders (`mayAddItems == true`). Under a shared `Archive` setup, you can create & share new multi-level subfolders directly in the Web UI using a temporary primary-account API key **held strictly in browser page memory** (never persisted, cleared on page refresh).
-  - Responsive light/dark interface with zero external CDNs, browser local timezone timestamps, live scan progress, rule CRUD/toggle/reorder, manual triggers, and metadata-only classification history.
+  - **Compact accordion Web UI**: The Rules panel defaults to collapsed and auto-collapses when monitoring starts. Target groups and nested groups act as accordions (one expanded at a time), drag-and-drop reorders groups, expanded parent rules show condition → children → fallback footer in execution order, and status polling never resets collapse state.
+  - Responsive light/dark interface with zero external CDNs, browser local timezone timestamps, live scan progress, rule CRUD/toggle/nesting, manual triggers, and OTP-masked classification history (no bodies).
 
 ## Quick Start (Docker Compose)
 
@@ -85,6 +88,7 @@ All variables below are **optional** when using the Web Onboarding Wizard and Se
 | `BATCH_PAUSE_MS` | No | `50` | Pause between full-scan batches (`0` disables) |
 | `ALLOWED_TARGETS` | No | Empty | Optional comma-separated whitelist of relative `Archive/` subfolders |
 | `HISTORY_LIMIT` | No | `200` | Max recent classification entries stored in `history.json` |
+| `HISTORY_INCLUDE_SUBJECT` | No | `true` | Save OTP-masked, truncated (≤120 chars) `subject` in `history.json` (`0600`) |
 | `DRY_RUN` | No | `false` | Run globally in read-only preview mode |
 
 ## Development & CI/CD

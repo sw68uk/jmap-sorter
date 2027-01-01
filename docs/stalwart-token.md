@@ -63,7 +63,7 @@ Grant only the minimum per-mailbox rights:
 
 | JMAP `MailboxRights` | IMAP ACL (RFC 4314) | Needed? | Reason |
 | --- | --- | --- | --- |
-| `mayReadItems` | `l` + `r` | **Yes** | Look up `Archive` and read message metadata (`from`, `mailboxIds`) |
+| `mayReadItems` | `l` + `r` | **Yes** | Look up `Archive` and read message metadata (`from`, `to`, `subject`, `mailboxIds`) |
 | `mayAddItems` | `i` | **Yes** | Add matched messages into target `Archive/<subfolder>` |
 | `mayRemoveItems` | `t` / `e` | **Yes** | Remove matched messages from source folder to complete MOVE |
 | `mayCreateChild` | `k` | No (optional) | Not needed when creating & sharing subfolders from the Web UI (`POST /api/mailboxes/create-shared`) |
@@ -128,7 +128,7 @@ DRY_RUN=true
 
 If you choose not to set up a separate service account and mailbox sharing:
 - A `Replace`-mode API Key on your main account still strips sending (`EmailSubmission*`), deleting (`jmapEmailDestroy`), IMAP/SMTP/DAV, and all admin (`sys*`) privileges.
-- **Limitation**: Stalwart API Key permissions are method-level, so a compromised token **could** still call `Email/query`, `Email/get`, and `Email/set` on `INBOX`. Isolation to `Archive` and `["from", "mailboxIds"]` is then enforced **only** by `jmap-sorter` itself (hardcoded filters + `ALLOWED_TARGETS` + automated wire tests).
+- **Limitation**: Stalwart API Key permissions are method-level, so a compromised token **could** still call `Email/query`, `Email/get`, and `Email/set` on `INBOX`. Isolation to `Archive` and `["from", "to", "subject", "mailboxIds"]` is then enforced **only** by `jmap-sorter` itself (hardcoded filters + `ALLOWED_TARGETS` + automated wire tests).
 
 ---
 
@@ -149,4 +149,4 @@ When running **Option A** (dedicated service account + shared `Archive`), the fo
 
 ## Remaining Protocol Limitation (Both Options)
 
-Neither Stalwart API Key permissions nor JMAP/IMAP mailbox ACLs can restrict reads to *only* the `from` header while blocking `body`. That privacy constraint is always enforced by `jmap-sorter` itself (hardcoded `properties: ["from", "mailboxIds"]`, verified by unit tests).
+Neither Stalwart API Key permissions nor JMAP/IMAP mailbox ACLs can restrict reads to message headers while blocking `body`. That privacy constraint is always enforced by `jmap-sorter` itself (hardcoded `properties: ["from", "to", "subject", "mailboxIds"]`, verified by unit tests).

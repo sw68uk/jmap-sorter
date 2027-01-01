@@ -63,7 +63,7 @@ Stalwart 原生支持 **JMAP Mail Sharing（`urn:ietf:params:jmap:mail:share`）
 
 | JMAP `MailboxRights` | IMAP ACL (RFC 4314) | 是否需要 | 用途 |
 | --- | --- | --- | --- |
-| `mayReadItems` | `l` + `r` | **需要** | 看到 `Archive` 并读取邮件元数据（`from`、`mailboxIds`） |
+| `mayReadItems` | `l` + `r` | **需要** | 看到 `Archive` 并读取邮件元数据（`from`、`to`、`subject`、`mailboxIds`） |
 | `mayAddItems` | `i` | **需要** | 把命中的邮件移入目标 `Archive/<子文件夹>` |
 | `mayRemoveItems` | `t` / `e` | **需要** | 把命中的邮件移出源目录（完成 MOVE） |
 | `mayCreateChild` | `k` | 不推荐 / 无需 | 改用 Web 页面「新建并共享 Archive 子目录」面板即可，无需授予此项 |
@@ -149,4 +149,4 @@ DRY_RUN=true
 
 ## 两种方案共有的协议边界
 
-无论是 Stalwart API Key 权限还是 JMAP/IMAP 邮箱 ACL，协议本身都无法做到“只允许读 `from`、禁止读正文 `body`”。因此“零正文读取”仍由 `jmap-sorter` 代码硬编码 `properties: ["from", "mailboxIds"]` 并配合单元测试保障。
+无论是 Stalwart API Key 权限还是 JMAP/IMAP 邮箱 ACL，协议本身都无法做到“只允许读邮件头、禁止读正文 `body`”。因此“零正文读取”仍由 `jmap-sorter` 代码硬编码 `properties: ["from", "to", "subject", "mailboxIds"]` 并配合单元测试保障。
