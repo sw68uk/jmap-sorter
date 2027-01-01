@@ -18,6 +18,7 @@ import (
 	"github.com/sw68uk/jmap-sorter/internal/rules"
 	"github.com/sw68uk/jmap-sorter/internal/sorter"
 	"github.com/sw68uk/jmap-sorter/internal/store"
+	"github.com/sw68uk/jmap-sorter/internal/suggest"
 )
 
 const (
@@ -33,6 +34,7 @@ type Server struct {
 	auth         *auth.Manager
 	store        *store.Store
 	sorter       *sorter.Sorter
+	suggest      *suggest.Manager
 	dataDir      string
 	masterKey    []byte
 	baseCfg      config.Config
@@ -67,6 +69,7 @@ func NewServerWithOptions(opts ServerOptions) (*Server, error) {
 		auth:         opts.Auth,
 		store:        opts.Store,
 		sorter:       opts.Sorter,
+		suggest:      suggest.NewManager(suggest.DefaultTTL),
 		dataDir:      opts.DataDir,
 		masterKey:    opts.MasterKey,
 		baseCfg:      opts.BaseCfg,
@@ -126,6 +129,7 @@ func (s *Server) routes() {
 	// Main dashboard
 	s.mux.HandleFunc("GET /{$}", s.handleIndexPage)
 	s.mux.HandleFunc("GET /app.js", s.requireSessionAsset("app.js", "text/javascript; charset=utf-8"))
+	s.mux.HandleFunc("GET /suggestions.js", s.requireSessionAsset("suggestions.js", "text/javascript; charset=utf-8"))
 
 	// Settings
 	s.mux.HandleFunc("GET /settings", s.handleSettingsPage)
@@ -143,6 +147,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/rules", s.requireSessionAPI(s.requireSameOrigin(s.handlePutRules)))
 	s.mux.HandleFunc("POST /api/scan", s.requireSessionAPI(s.requireSameOrigin(s.handleTriggerScan)))
 	s.mux.HandleFunc("GET /api/history", s.requireSessionAPI(s.handleGetHistory))
+
+	// Rule suggestions (in-memory TTL session, never persisted)
+	s.mux.HandleFunc("POST /api/suggestions/session", s.requireSessionAPI(s.requireSameOrigin(s.handleSuggestionSession)))
+	s.mux.HandleFunc("POST /api/suggestions/query", s.requireSessionAPI(s.requireSameOrigin(s.handleSuggestionQuery)))
+	s.mux.HandleFunc("POST /api/suggestions/preview", s.requireSessionAPI(s.requireSameOrigin(s.handleSuggestionPreview)))
+	s.mux.HandleFunc("POST /api/suggestions/save", s.requireSessionAPI(s.requireSameOrigin(s.handleSuggestionSave)))
 }
 
 func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
@@ -365,13 +375,30 @@ func (s *Server) persistMonitorFlag(enabled bool) error {
 }
 
 func (s *Server) handleGetRules(w http.ResponseWriter, _ *http.Request) {
-	rev, list := s.store.GetRules()
+	rev, list, groupOrder := s.store.GetRuleSet()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"revision":          rev,
 		"rules":             list,
+		"groupOrder":        groupOrder,
 		"allowedTargets":    s.getAllowedTargets(),
 		"monitoringEnabled": s.sorter.IsMonitoring(),
 	})
+}
+
+func validateWritableRecursive(list []rules.Rule, writable []string) string {
+	for _, rule := range list {
+		if rule.Action != rules.ActionSkip {
+			if rule.Target != rules.ArchiveRoot && !slices.Contains(writable, rule.Target) {
+				return rule.Target
+			}
+		}
+		if len(rule.Children) > 0 {
+			if bad := validateWritableRecursive(rule.Children, writable); bad != "" {
+				return bad
+			}
+		}
+	}
+	return ""
 }
 
 func (s *Server) handlePutRules(w http.ResponseWriter, r *http.Request) {
@@ -381,7 +408,8 @@ func (s *Server) handlePutRules(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Rules []rules.Rule `json:"rules"`
+		Rules      []rules.Rule `json:"rules"`
+		GroupOrder []string     `json:"groupOrder"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
@@ -399,17 +427,23 @@ func (s *Server) handlePutRules(w http.ResponseWriter, r *http.Request) {
 
 	if s.sorter.MailboxesSynced() {
 		writable := s.sorter.WritableFolders()
-		for _, rule := range normalized {
-			if !slices.Contains(writable, rule.Target) {
-				writeJSON(w, http.StatusBadRequest, map[string]string{
-					"error": "目标文件夹 " + rule.Target + " 不存在或缺少 mayAddItems 写入权限，请先在页面下方创建并共享该目录",
-				})
-				return
-			}
+		if bad := validateWritableRecursive(normalized, writable); bad != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": "目标文件夹 " + bad + " 不存在或缺少 mayAddItems 写入权限，请先在页面下方创建并共享该目录",
+			})
+			return
 		}
 	}
 
-	rev, changed, err := s.store.SaveRules(normalized)
+	var (
+		rev     int64
+		changed bool
+	)
+	if req.GroupOrder != nil {
+		rev, changed, err = s.store.SaveRuleSet(normalized, req.GroupOrder)
+	} else {
+		rev, changed, err = s.store.SaveRules(normalized)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save rules"})
 		return
@@ -418,10 +452,12 @@ func (s *Server) handlePutRules(w http.ResponseWriter, r *http.Request) {
 		s.sorter.NotifyRulesChanged()
 	}
 
+	_, _, savedOrder := s.store.GetRuleSet()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"revision":          rev,
 		"changed":           changed,
 		"rules":             normalized,
+		"groupOrder":        savedOrder,
 		"monitoringEnabled": s.sorter.IsMonitoring(),
 		"enabledRuleCount":  s.sorter.EnabledRuleCount(),
 	})
@@ -532,6 +568,10 @@ func (s *Server) handleCreateSharedMailbox(w http.ResponseWriter, r *http.Reques
 	}, s.getAllowedTargets())
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if normRule.Target == rules.ArchiveRoot {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "must specify a subfolder under 'Archive/'"})
 		return
 	}
 

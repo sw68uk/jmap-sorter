@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/sw68uk/jmap-sorter/internal/auth"
 	"github.com/sw68uk/jmap-sorter/internal/config"
 	"github.com/sw68uk/jmap-sorter/internal/jmap"
+	"github.com/sw68uk/jmap-sorter/internal/rules"
 	"github.com/sw68uk/jmap-sorter/internal/sorter"
 	"github.com/sw68uk/jmap-sorter/internal/store"
 )
@@ -335,5 +338,120 @@ func TestOnboardingFlowRedirectsAndWipesBootstrapPassword(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &afterResp)
 	if _, leaked := afterResp["password"]; leaked {
 		t.Fatalf("bootstrap password MUST be wiped immediately after step 1")
+	}
+}
+
+func TestPutRulesV2GroupOrderAndSkip(t *testing.T) {
+	dir := t.TempDir()
+	authMgr, creds, err := auth.Init(dir, false)
+	if err != nil {
+		t.Fatalf("auth.Init: %v", err)
+	}
+	if err := authMgr.SetCredentialsOnboarding(creds.Username, creds.Password); err != nil {
+		t.Fatalf("SetCredentialsOnboarding: %v", err)
+	}
+	st, err := store.Open(dir, 50)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	sr := sorter.New(config.Config{BatchSize: 200, HistoryLimit: 50}, nil, st, nil)
+	srv, err := NewServer(authMgr, st, sr, nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	h := srv.Handler()
+
+	// Login
+	loginBody, _ := json.Marshal(map[string]string{"username": creds.Username, "password": creds.Password})
+	loginReq := httptest.NewRequest(http.MethodPost, "http://example.local/api/login", bytes.NewReader(loginBody))
+	loginReq.Host = "example.local"
+	loginReq.Header.Set("Origin", "http://example.local")
+	loginRec := httptest.NewRecorder()
+	h.ServeHTTP(loginRec, loginReq)
+	sc := loginRec.Result().Cookies()[0]
+
+	// Save v2 nested rule with action: "skip", negated child, Archive root target, and explicit groupOrder.
+	payload := map[string]any{
+		"groupOrder": []string{rules.SkipGroupKey, "Archive"},
+		"rules": []map[string]any{
+			{
+				"id":        "skip-root",
+				"name":      "Filter",
+				"enabled":   true,
+				"field":     "from",
+				"matchMode": "domain_and_subdomains",
+				"pattern":   "github.com",
+				"action":    "skip",
+				"children": []map[string]any{
+					{
+						"id":        "child-1",
+						"enabled":   true,
+						"field":     "subject",
+						"matchMode": "subject_contains",
+						"pattern":   "digest",
+						"negate":    true,
+						"action":    "move",
+						"target":    "Archive/Security",
+					},
+				},
+			},
+			{
+				"id":        "keep-archive",
+				"enabled":   true,
+				"field":     "to",
+				"matchMode": "exact_with_subaddress",
+				"pattern":   "alice+news@example.com",
+				"action":    "move",
+				"target":    "Archive",
+			},
+		},
+	}
+	body, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPut, "http://example.local/api/rules", bytes.NewReader(body))
+	req.Host = "example.local"
+	req.Header.Set("Origin", "http://example.local")
+	req.AddCookie(sc)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/rules failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		GroupOrder []string     `json:"groupOrder"`
+		Rules      []rules.Rule `json:"rules"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if !slices.Equal(resp.GroupOrder, []string{rules.SkipGroupKey, "Archive"}) {
+		t.Fatalf("unexpected groupOrder: %v", resp.GroupOrder)
+	}
+	if resp.Rules[1].Pattern != "alice@example.com" {
+		t.Fatalf("expected +tag stripped in saved rule, got %q", resp.Rules[1].Pattern)
+	}
+
+	// Ensure GET /api/rules returns groupOrder too.
+	getReq := httptest.NewRequest(http.MethodGet, "http://example.local/api/rules", nil)
+	getReq.AddCookie(sc)
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/rules failed: %d", getRec.Code)
+	}
+	if !strings.Contains(getRec.Body.String(), `"groupOrder"`) {
+		t.Fatalf("expected groupOrder in GET /api/rules response: %s", getRec.Body.String())
+	}
+}
+
+func TestStaticAppJSNoInnerHTML(t *testing.T) {
+	for _, name := range []string{"static/app.js", "static/suggestions.js"} {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if strings.Contains(string(data), "innerHTML") {
+			t.Fatalf("%s MUST NOT use innerHTML", name)
+		}
 	}
 }
